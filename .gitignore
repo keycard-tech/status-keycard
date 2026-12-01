@@ -10,3 +10,12 @@
 /gradle.properties
 buildSrc/build
 buildSrc/.gradle
+
+# Probe applet output
+poc/**/build/
+__pycache__/
+
+# Reference material fetched for the Baby Jubjub work: the npm tree and unpacked packages.
+# What is checked against is kept: poseidon_constants.json and the vectors circomlibjs wrote.
+poc/babyjubjub/ref/node/
+poc/babyjubjub/ref/*.tgz
