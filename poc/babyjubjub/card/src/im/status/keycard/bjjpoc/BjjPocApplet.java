@@ -20,10 +20,11 @@ import javacard.framework.Util;
  * Ay, message), S = r + c*s, which is Semaphore's, including the fact that the public key carries the
  * division by the cofactor and the response does not.
  *
- * The secret scalar and the nonce are inputs. That is a probe's convenience, not a design: on a real
- * card the scalar would come from its own key hierarchy and the nonce from its own generator. It is
- * what makes the results checkable against poc/babyjubjub/semaphore.py, which verifies the signatures
- * this card produces.
+ * Both halves of the secret arrive two ways. SIGN takes the scalar and the nonce as inputs, which is
+ * what makes the arithmetic checkable against poc/babyjubjub/semaphore.py; SIGN_MSG takes only the
+ * message and derives them inside from an identity loaded once with IDENTITY, the way Semaphore itself
+ * derives them, so the scalar crosses no interface. A card that cannot answer for its own public key
+ * would be useless, so IDENTITY also hands out the point the scalar belongs to.
  */
 public class BjjPocApplet extends Applet {
   static final byte INS_INFO = (byte)0xA0;
@@ -32,6 +33,8 @@ public class BjjPocApplet extends Applet {
   static final byte INS_CONSTS = (byte)0xF2;
   static final byte INS_POSEIDON = (byte)0xF4;
   static final byte INS_SIGN = (byte)0xF6;
+  static final byte INS_IDENTITY = (byte)0xF7;
+  static final byte INS_SIGN_MSG = (byte)0xFA;
   static final byte INS_DIGEST = (byte)0xF8;
   static final byte INS_DIGEST_BLOCK = (byte)0xF9;
   static final byte INS_BENCH = (byte)0xFB;
@@ -51,11 +54,13 @@ public class BjjPocApplet extends Applet {
   private static final short S = (short)(FE * 5);
   private static final short SIGN_LEN = (short)(FE * 6);
 
-  /** Scratch: the reduced nonce, the shifted and reduced secret, and s reduced. */
+  /** Scratch: the reduced nonce, the shifted and reduced secret, s, and the hash input the nonce
+   *  is derived from, which is two halves long. */
   private static final short NONCE = 0;
   private static final short SHIFTED = FE;
   private static final short SECRET = (short)(FE * 2);
-  private static final short SCRATCH_LEN = (short)(FE * 3);
+  private static final short MESSAGE = (short)(FE * 3);
+  private static final short SCRATCH_LEN = (short)(FE * 5);
 
   private BabyJubjub bjj;
   private PoseidonT6 poseidon6;
@@ -68,6 +73,25 @@ public class BjjPocApplet extends Applet {
   private byte[] weierstrassR;
   private byte[] reply;
   private byte[] scratch;
+  /**
+   * 2^256 mod l. A nonce is `int_le(digest)` over a 64-byte BLAKE output, which is wider than the
+   * engine's operands, so it is split at 2^256 and recombined: `lo + 2^256 * hi` with both halves
+   * already below l.
+   */
+  private static final byte[] TWO_256_MOD_L = {
+      (byte)0x01, (byte)0xf1, (byte)0x64, (byte)0x24, (byte)0xe1, (byte)0xbb, (byte)0x77, (byte)0x24,
+      (byte)0xf8, (byte)0x5a, (byte)0x92, (byte)0x01, (byte)0xd8, (byte)0x18, (byte)0xf0, (byte)0x15,
+      (byte)0xe7, (byte)0xac, (byte)0xff, (byte)0xc6, (byte)0xa0, (byte)0x98, (byte)0xf2, (byte)0x4b,
+      (byte)0x07, (byte)0x33, (byte)0x15, (byte)0xde, (byte)0xa0, (byte)0x8f, (byte)0x9c, (byte)0x76
+  };
+
+  /**
+   * The Semaphore private key, 32 bytes, in ordinary persistent memory. This is a probe, so secret
+   * storage means an array no command reads out; a wallet would hold these bytes in a secure file
+   * behind an access condition, or keep them only for the length of one command.
+   */
+  private byte[] privateKey;
+  private boolean identity;
 
   private BjjPocApplet() {
     // The field arithmetic needs only the math package's modular operations; the point multiply needs
@@ -96,6 +120,7 @@ public class BjjPocApplet extends Applet {
     reply = JCSystem.makeTransientByteArray(SIGN_LEN, JCSystem.CLEAR_ON_DESELECT);
     scratch = JCSystem.makeTransientByteArray(SCRATCH_LEN, JCSystem.CLEAR_ON_DESELECT);
     blake = new Blake512();
+    privateKey = new byte[FE];
   }
 
   public static void install(byte[] bArray, short bOffset, byte bLength) {
@@ -138,6 +163,12 @@ public class BjjPocApplet extends Applet {
       case INS_SIGN:
         sign(apdu);
         break;
+      case INS_SIGN_MSG:
+        signMessage(apdu);
+        break;
+      case INS_IDENTITY:
+        identityCommand(apdu);
+        break;
       default:
         ISOException.throwIt(ISO7816.SW_INS_NOT_SUPPORTED);
     }
@@ -158,7 +189,8 @@ public class BjjPocApplet extends Applet {
     buf[12] = (byte)(poseidon3 == null ? 0 : 1);
     buf[13] = (byte)(poseidon3 != null && poseidon3.ready() ? 1 : 0);
     buf[14] = (byte)(blake == null ? 0 : 1);
-    apdu.setOutgoingAndSend((short)0, (short)15);
+    buf[15] = (byte)(identity ? 1 : 0);
+    apdu.setOutgoingAndSend((short)0, (short)16);
   }
 
   private void memory(APDU apdu) {
@@ -284,6 +316,122 @@ public class BjjPocApplet extends Applet {
     apdu.setOutgoingAndSend((short)0, Blake512.DIGEST);
   }
 
+  /**
+   * Semaphore's signature from an identity already loaded: the host sends the message and gets back
+   * what it would get from `sign`, and nothing in this command carries the scalar or the nonce.
+   *
+   * Both are the hashes Semaphore itself uses -- `s = int_le(prune(blake512(prv)[0..32]))` and
+   * `r = int_le(blake512(blake512(prv)[32..64] || le(msg))) mod l` -- so the scheme stays the
+   * deterministic one circomlib signs with, and the price is two hash blocks, 2.0 s on top of the
+   * 8.7 s a signature already costs here.
+   */
+  private void signMessage(APDU apdu) {
+    byte[] buf = apdu.getBuffer();
+
+    if (bjj == null || poseidon6 == null) {
+      ISOException.throwIt(ISO7816.SW_FUNC_NOT_SUPPORTED);
+    }
+    if (!identity) {
+      ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
+    }
+    if ((short)(buf[ISO7816.OFFSET_LC] & 0xFF) != FE) {
+      ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+    }
+
+    deriveScalar();
+
+    // h1[32..64] and the message reversed, which is the whole input of the nonce hash and exactly one
+    // block. Copying the half out first is what makes `reply` free to reuse for the digest.
+    Util.arrayCopyNonAtomic(reply, FE, scratch, MESSAGE, FE);
+    reverseInto(buf, ISO7816.OFFSET_CDATA, scratch, (short)(MESSAGE + FE), FE);
+    blake.reset();
+    blake.update(scratch, MESSAGE, (short)(FE * 2));
+    blake.finish(reply, (short)0);
+
+    // The digest is read little-endian and in full: 64 bytes, wider than anything the modular engine
+    // reduces, so the two halves are reduced separately and joined by 2^256 mod l.
+    reverseInto(reply, (short)0, scratch, MESSAGE, FE);
+    reverseInto(reply, FE, scratch, (short)(MESSAGE + FE), FE);
+    scalars.reduce(scratch, MESSAGE);
+    scalars.reduce(scratch, (short)(MESSAGE + FE));
+    Util.arrayCopyNonAtomic(TWO_256_MOD_L, (short)0, scratch, NONCE, FE);
+    scalars.mul(scratch, (short)(MESSAGE + FE), scratch, NONCE);
+    scalars.add(scratch, (short)(MESSAGE + FE), scratch, MESSAGE);
+    Util.arrayCopyNonAtomic(scratch, (short)(MESSAGE + FE), scratch, NONCE, FE);
+
+    signBody(apdu, buf, ISO7816.OFFSET_CDATA);
+  }
+
+  /**
+   * h1 = blake512(privateKey) in `reply` -- which the caller reads before anything else writes there
+   * -- and the secret scalar, big-endian, in scratch. The prune is defined on the little-endian array,
+   * so in this copy circomlib's byte 0 is the last byte and its byte 31 the first.
+   */
+  private void deriveScalar() {
+    blake.reset();
+    blake.update(privateKey, (short)0, FE);
+    blake.finish(reply, (short)0);
+    reverseInto(reply, (short)0, scratch, SECRET, FE);
+    scratch[(short)(SECRET + FE - 1)] &= (byte)0xF8;
+    scratch[SECRET] &= (byte)0x7F;
+    scratch[SECRET] |= (byte)0x40;
+  }
+
+  private static void reverseInto(byte[] from, short fromOff, byte[] to, short toOff, short len) {
+    for (short i = 0; i < len; i++) {
+      to[(short)(toOff + i)] = from[(short)(fromOff + len - 1 - i)];
+    }
+  }
+
+  /**
+   * The identity's public key, `(s >> 3) * B` in Edwards coordinates, derived from the stored key: the
+   * answer a host needs and cannot compute for itself without the scalar.
+   */
+  private void identityPublicKey(APDU apdu) {
+    byte[] buf = apdu.getBuffer();
+
+    if (bjj == null) {
+      ISOException.throwIt(ISO7816.SW_FUNC_NOT_SUPPORTED);
+    }
+
+    deriveScalar();
+    Util.arrayCopyNonAtomic(scratch, SECRET, scratch, SHIFTED, FE);
+    shiftRight3(scratch, SHIFTED);
+    scalars.reduce(scratch, SHIFTED);
+    bjj.multiply(scratch, SHIFTED, buf, (short)0);
+    bjj.toEdwards(buf, (short)0, buf, BabyJubjub.POINT_LEN);
+    // The map appends the Edwards coordinates behind the Weierstrass point the multiply produced, so
+    // the identity's key is what follows -- and only that, since it is a point in the group a host
+    // will use, not the coordinates the engine happened to work in.
+    apdu.setOutgoingAndSend(BabyJubjub.POINT_LEN, (short)(FE * 2));
+  }
+
+  /**
+   * P1 1 stores the 32-byte Semaphore private key, P1 0 wipes it, P1 2 answers the public key that
+   * goes with it. No command reads the key or its hash back out.
+   */
+  private void identityCommand(APDU apdu) {
+    byte[] buf = apdu.getBuffer();
+    byte mode = buf[ISO7816.OFFSET_P1];
+
+    if (mode == 2) {
+      identityPublicKey(apdu);
+      return;
+    }
+
+    if (mode == 1) {
+      if ((short)(buf[ISO7816.OFFSET_LC] & 0xFF) != FE) {
+        ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+      }
+      Util.arrayCopyNonAtomic(buf, ISO7816.OFFSET_CDATA, privateKey, (short)0, FE);
+      identity = true;
+    } else {
+      Util.arrayFillNonAtomic(privateKey, (short)0, FE, (byte)0);
+      identity = false;
+    }
+  }
+
+  /** The scalar and the nonce as inputs, for checking the arithmetic on its own. */
   private void sign(APDU apdu) {
     byte[] buf = apdu.getBuffer();
 
@@ -296,21 +444,32 @@ public class BjjPocApplet extends Applet {
     }
 
     short in = ISO7816.OFFSET_CDATA;
-
     Util.arrayCopyNonAtomic(buf, (short)(in + FE), scratch, NONCE, FE);
+    Util.arrayCopyNonAtomic(buf, in, scratch, SECRET, FE);
+
+    signBody(apdu, buf, (short)(in + FE * 2));
+  }
+
+  /**
+   * R = r*B, A = (s>>3)*B, c = Poseidon6(Rx, Ry, Ax, Ay, message), S = r + c*s, from the nonce and the
+   * scalar already in scratch. The message is copied from wherever its caller keeps it, which is the
+   * only difference between the two commands that reach here.
+   */
+  private void signBody(APDU apdu, byte[] msgBuf, short msgOff) {
+    byte[] buf = apdu.getBuffer();
+
     scalars.reduce(scratch, NONCE);
     bjj.multiply(scratch, NONCE, weierstrassR, (short)0);
     bjj.toEdwards(weierstrassR, (short)0, reply, RX);
 
-    Util.arrayCopyNonAtomic(buf, in, scratch, SHIFTED, FE);
-    Util.arrayCopyNonAtomic(buf, in, scratch, SECRET, FE);
+    Util.arrayCopyNonAtomic(scratch, SECRET, scratch, SHIFTED, FE);
     shiftRight3(scratch, SHIFTED);
     scalars.reduce(scratch, SHIFTED);
     scalars.reduce(scratch, SECRET);
     bjj.multiply(scratch, SHIFTED, weierstrassA, (short)0);
     bjj.toEdwards(weierstrassA, (short)0, reply, AX);
 
-    Util.arrayCopyNonAtomic(buf, (short)(in + FE * 2), reply, C, FE);
+    Util.arrayCopyNonAtomic(msgBuf, msgOff, reply, C, FE);
     elements.reduce(reply, C);
     poseidon6.hash(reply, RX, scratch, SHIFTED, WTX_EVERY_ROUND);
 

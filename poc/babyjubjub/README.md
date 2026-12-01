@@ -21,6 +21,7 @@ python3 probe_t3.py       # the two-input width, and what a RAILGUN inclusion pr
 python3 probe_railgun.py  # the card's signature against RAILGUN's own circomlibjs fork
 python3 blake512.py       # BLAKE-512, checked against the Oracle hash the signer uses
 python3 probe_blake.py    # that hash on the card, and the s and r it implies
+python3 probe_identity.py # message in, signature out: the scalar never crosses the interface
 python3 bench_blake.py 400  # what the card's primitives cost, before writing another one
 ```
 

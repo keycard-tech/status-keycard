@@ -69,6 +69,8 @@ What the card adds to that picture:
 | 16 t=3 hashes in one command — the arithmetic of a RAILGUN inclusion proof, not its tree logic | 33.8 s |
 | Poseidon t=6 in Python on a laptop | 4 ms |
 | `SIGN`: two multiplications, two maps, one hash, three scalar operations | 8.78 s |
+| `SIGN_MSG`: the same with `s` and `r` derived on card from the stored identity | 10.70 s |
+| `IDENTITY` with P1 = 2: the identity's public key, BLAKE plus one multiplication | 1.48 s |
 | the same `SIGN` minus its hash, which is what the four arithmetic steps and two maps cost | 1.10 s |
 | upload of the 14 208-byte round-constant table, once, not per session | 4.3 s |
 
@@ -167,6 +169,31 @@ asking for them `CLEAR_ON_RESET` made **install itself fail with `6F00`** — th
 gone, as the ed25519 probe's `INS MEM` already said (247 bytes left, of which this needed 344). Nothing in
 a hash outlives the command that used it, so `CLEAR_ON_DESELECT` is both the fix and the right thing.
 
+## The scalar and the nonce, derived inside
+
+`INS IDENTITY` takes the 32-byte Semaphore private key once, `INS SIGN_MSG` takes the message, and the
+card produces the signature: `s = int_le(prune(blake512(prv)[0..32]))` and
+`r = int_le(blake512(blake512(prv)[32..64] ‖ le(msg))) mod l`, the same two hashes the signer computes, for
+two blocks — **2.0 s** on top of the 8.7 s. `IDENTITY` with P1 = 2 answers the point that goes with the
+key, which the host cannot compute for itself and which nothing else in the exchange reveals. Wiping the
+identity closes the command again, with `6985`.
+
+Two traps in that, both worth more than the code that fixed them:
+
+- **The nonce reads the whole 64-byte digest little-endian**, which is a number the modular engine cannot
+  reduce in one go — its operands are 32 bytes. Split it at 2^256: reduce each half, then
+  `lo + (2^256 mod l) · hi`. Taking the first 32 bytes instead gives a scalar that is wrong and
+  *entirely self-consistent*: `A`, `R`, `c` and `S` agree with each other, and the RAILGUN fork's
+  `verifyPoseidon` **accepts** the result, because it is a correct signature for a different key. No check
+  inside a signature can tell you that the key is not the one the identity implies; the comparison that
+  catches it is the card's own public key against the host's, which is why `probe_identity.py` starts
+  there.
+- `prune` is defined on the little-endian array, so in a big-endian copy circomlib's byte 0 is the **last**
+  byte and its byte 31 the first. And clearing the three low bits cannot change `s >> 3` — the public key
+  is the same with or without it — so a prune that sets bit 254 on one identity and finds it already set
+  on another fails on one key and passes on the next. That is how the host side of this probe was wrong
+  first, and it looked like the card disagreeing about one identity out of two.
+
 ## Why this is a package of its own, and where the table lives
 
 `INS MEM` on the ed25519 probe reports what its own applet has left: **247 bytes of transient-reset
@@ -192,8 +219,10 @@ Both widths live at the same time, which `probe_t3.py` checks by re-hashing t=6 
 | `F4` POSEIDON | P1 repeats if nonzero, P2 the state width | (P2−1) × 32 bytes | the hash |
 | `F0` PUBKEY | 1 appends Edwards | 32-byte scalar | `04‖X‖Y`, then `x‖y` |
 | `F6` SIGN | | secret scalar ‖ nonce ‖ message | `Rx‖Ry‖Ax‖Ay‖c‖S`, 192 bytes |
+| `F7` IDENTITY | 1 stores the key, 2 answers its public key, 0 wipes it | 32-byte Semaphore private key | P1 2: `Ax‖Ay` |
 | `F8` DIGEST | | up to 190 bytes | the 64-byte BLAKE-512 digest |
 | `F9` DIGEST_BLOCK | | one 128-byte block ‖ 2-byte counter | the compression of that block from the IV |
+| `FA` SIGN_MSG | | 32-byte message | the same 192 bytes as SIGN, from the stored identity |
 | `FB` BENCH | the primitive | repeat count | its checksum |
 
 `SIGN` takes the secret scalar and the nonce as inputs, which is a probe's convenience and not a
@@ -203,10 +232,12 @@ differs for any message above about 2^251; the probe signs a 253-bit message for
 
 ## What a wallet would still need
 
-- **A `SIGN` that never lets the scalar out.** The hash exists now, but `F6` still takes `s` and `r` from
-  the host, which is a probe's convenience. The card can compute both — `probe_blake.py` shows it deriving
-  the same `s`, public key and nonce the signer does — so the next `SIGN` takes only the message and reads
-  `h1` from a private file, at two extra blocks per signature: about 1.8 s on top of 8.7 s.
+- **A place for the key that is more than an array.** `FA SIGN_MSG` takes the message alone: the card
+  holds the 32-byte `prv` from one `IDENTITY` command, derives `s` and the nonce itself, and answers a
+  signature the RAILGUN fork accepts — 10.7 s against the 8.7 s of the same signature with the scalars
+  handed in. On this probe the key lives in a plain persistent array that no command reads out; a wallet
+  would keep it in a file with an access condition, and the `prv` itself would arrive from the
+  HMAC-SHA512 ratchet off the BIP39 seed rather than over the interface.
 - **The Merkle root.** A signature over notes is only useful with an inclusion proof, and RAILGUN's tree
   is 16 deep, so checking that the notes a signature spends are really under the root the host claims is
   16 t=3 hashes: **33.8 s measured** for the 16 hashes in one command, for one input note. The tree walk
@@ -256,6 +287,7 @@ Python is compared with circomlib, and circomlib's own output is read from
 | `probe_sign.py` | 16, on the card — the hash against `poseidon.py`, the derived public key and the challenge and the verification equation against `semaphore.py` |
 | `probe_railgun.py` | 12, on the card — `R8`, `S` and the public key identical to what RAILGUN's own circomlibjs fork produces, and that fork's `verifyPoseidon` accepting the card's signature |
 | `probe_t3.py` | 11, on the card — t=3 against `poseidon.py`, both tables resident at once, and the cost of a 16-level path |
+| `probe_identity.py` | 36, on the card — `R8`, `S` and the public key identical to RAILGUN's fork with only the message sent, both verifiers accepting, the nonce reproducible, and `6985` before the identity is loaded and after it is wiped |
 | `probe_blake.py` | 51, on the card — BLAKE-512 at every length that changes the padding, the compression function on its own, and the derived `s`, public key and nonce against RAILGUN's fork |
 | `bench_blake.py` | primitive prices, not assertions: memory versus arithmetic, frame versus array, native copy versus loop |
 
@@ -275,6 +307,7 @@ python3 probe_t3.py                                              # uploads both,
 python3 probe_railgun.py                                         # against RAILGUN's own signer
 python3 probe_bjj.py                                             # the curve: what the engine makes of it
 python3 probe_blake.py                                           # needs blake-hash for its own self-test
+python3 probe_identity.py                                        # the message in, the signature out, the scalar nowhere
 python3 bench_blake.py 400                                       # what each primitive costs
 ```
 
