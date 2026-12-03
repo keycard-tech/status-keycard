@@ -49,7 +49,9 @@ public class EdPocApplet extends Applet {
 
   static final short KEY_LEN = 32;
   static final short MAX_PATH_ELEMS = 10;
-  static final short MAX_MSG = 128;
+  // Beyond 96 bytes of message the library stops hashing the fixed part and the message in one
+  // command-sized copy, so this is what puts its streaming path on the card.
+  static final short MAX_MSG = 192;
 
   private static final short HMAC_OUT_SIZE = 64;
   private static final short HMAC_OUT_OFF = 0;
@@ -456,11 +458,10 @@ public class EdPocApplet extends Applet {
         wPub = (ECPublicKey)KeyBuilder.buildKey(KeyBuilder.TYPE_EC_FP_PUBLIC, (short)(FE_LEN * 8), false);
       }
       step = 2;
-      setParams(wPriv, field, a, b, order);
+      setParams(wPriv, field, a, b, order, generator);
       wPriv.setS(buf, ISO7816.OFFSET_CDATA, KEY_LEN);
       step = 3;
-      setParams(wPub, field, a, b, order);
-      wPub.setG(generator, (short)0, (short)(1 + FE_LEN * 2));
+      setParams(wPub, field, a, b, order, generator);
       step = 4;
       wAgreement = KeyAgreement.getInstance(algorithm, false);
       step = 5;
@@ -487,10 +488,17 @@ public class EdPocApplet extends Applet {
     apdu.setOutgoingAndSend((short)0, (short)(2 + len));
   }
 
-  private static void setParams(ECKey key, byte[] field, byte[] a, byte[] b, byte[] order) {
+  /**
+   * The whole curve on the key, generator included. A platform is entitled to consider a key whose
+   * curve is only half described unusable, and one does: without setG the agreement's init answers
+   * UNINITIALIZED_KEY.
+   */
+  private static void setParams(ECKey key, byte[] field, byte[] a, byte[] b, byte[] order,
+      byte[] generator) {
     key.setFieldFP(field, (short)0, FE_LEN);
     key.setA(a, (short)0, FE_LEN);
     key.setB(b, (short)0, FE_LEN);
+    key.setG(generator, (short)0, (short)(1 + FE_LEN * 2));
     key.setR(order, (short)0, FE_LEN);
     key.setK((short)(field == W_FIELD_P ? 8 : 1));
   }
@@ -782,9 +790,17 @@ public class EdPocApplet extends Applet {
     }
 
     x25519.setPrivate(buf, ISO7816.OFFSET_CDATA);
-    short outLen = len == KEY_LEN
-        ? x25519.getPublic(scratch, SIG_OUT_OFF)
-        : x25519.sharedSecret(buf, (short)(ISO7816.OFFSET_CDATA + KEY_LEN), scratch, SIG_OUT_OFF);
+    short outLen;
+    try {
+      outLen = len == KEY_LEN
+          ? x25519.getPublic(scratch, SIG_OUT_OFF)
+          : x25519.sharedSecret(buf, (short)(ISO7816.OFFSET_CDATA + KEY_LEN), scratch, SIG_OUT_OFF);
+    } catch (CryptoException e) {
+      // A peer the curve refuses. Left alone it is a 6F00 with nothing to explain it, which is the
+      // thing this applet exists to find out how to avoid.
+      ISOException.throwIt(ISO7816.SW_WRONG_DATA);
+      return;
+    }
     x25519.clear();
 
     Util.arrayCopyNonAtomic(scratch, SIG_OUT_OFF, buf, (short)0, outLen);

@@ -93,20 +93,54 @@ an applet that intends to be slow has to say so, once per second of work.
 
 The hash and the point multiply are different dependencies, and the wrapper package makes the split
 visible. `BigNumberMath` — four modular operations — is available wherever the package is. `CurveMath`,
-the native curve multiplication, is there only when the platform's crypto export is new enough; where it
-is not, the package's `CurveMath` is the variant whose constructor throws `SW_FUNC_NOT_SUPPORTED`, which
+the curve multiplication, needs a point arithmetic of some kind from the platform; where there is none,
+the package's `CurveMath` is the variant whose constructor throws `SW_FUNC_NOT_SUPPORTED`, which
 is a runtime answer rather than a link failure and can be handled by the applet and by a host.
 
-Measured rather than inferred: with the math package built for the older platform on the card, the probe
+Measured rather than inferred: with the **software** math package on the card, the probe
 answered Poseidon t=6 correctly on three vectors (7.62 s each) and on four hashes in one 30.3 s command,
-while `PUBKEY` and `SIGN` answered `6A81`. So the hash needs nothing an older JCOP4 lacks, and the Baby
-Jubjub multiplication is the newer-platform half. Without it that multiplication is double-and-add over
-`modMul` and `modAdd` — the shape measured for ed25519 at 11.6 s — which makes a slow signature rather
-than an impossible one, now that a command can hold a reader for 30 s. `INS INFO` reports the two halves
-separately, so a host can tell which one a card lacks.
+while `PUBKEY` and `SIGN` answered `6A81`. So the hash needs nothing that package lacks, and the Baby
+Jubjub multiplication is the half that has to come from somewhere. Without a point arithmetic it is
+double-and-add over `modMul` and `modAdd` — the shape measured for ed25519 at 11.6 s — which makes a slow
+signature rather than an impossible one, now that a command can hold a reader for 30 s. `INS INFO`
+reports the two halves separately, so a host can tell which one a card lacks.
 
-That is API level, not silicon: both builds ran on this same card, so the field operations were the same
-native calls at the same speed. An older card has not been measured here.
+That is API level, not silicon, and both builds have now been measured on their own hardware. The second
+card is a JCOP 4 on SCP02 with 3DES keys, whose build is the JCOP4 one: `the four modular operations` —
+the four modular operations — and nothing else. No `a point engine`, no ed25519 or X25519 module, no
+`Signature.ALG_HMAC_SHA_512`. Every probe here passes on it with the applet CAPs unchanged — 20/20 curve,
+12/12 RAILGUN, 11/11 t=3, 51/51 BLAKE, 36/36 identity — because `CurveMath` built for that target gets
+its multiplication out of a key agreement: the scalar goes into an `ECPrivateKey` carrying the caller's
+explicit parameters, the point is handed over as the peer's public value, and
+`a point-returning key agreement` answers both coordinates rather than the digest of one that a DH
+secret is made of. The platform is asked to agree a key on a curve it has never heard of, which is all
+the JCOP45 build asks of it too.
+
+| | JCOP45 card | JCOP4 card |
+| --- | --- | --- |
+| one multiplication on the Baby Jubjub image | 56 ms | 153 ms |
+| the same plus the map to Edwards coordinates | 565 ms | 660 ms |
+| Poseidon t=6 | 7.68 s | 6.77 s |
+| `SIGN` | 8.78 s | 7.96 s |
+| `SIGN_MSG` | 10.70 s | 9.97 s |
+| `IDENTITY` with P1 = 2 | 1.48 s | 1.45 s |
+| BLAKE-512, one block | 0.88 s | 0.95 s |
+
+The older card is the faster signer, which is worth pausing on: its multiplication costs 2.7x what the
+newer one's costs and arrives through a key agreement instead of a curve engine, but its modular
+arithmetic is quicker — the hash, which is nothing but modular arithmetic, is 12% faster — and the hash
+is nine tenths of a Semaphore signature. Bitwise work goes the other way, 8% slower per BLAKE block.
+Deriving `s` and the nonce on the card costs the same 2.0 s on both, which is what it should be: BLAKE
+of 32 bytes twice, measured at 1 271 ms on the newer card and 2 018 ms on the older one in the same
+command as the signature it feeds.
+
+A card with neither a curve engine nor a point-returning key agreement still signs, just slowly: a probe
+build of the applet that replaced `CurveMath` with double-and-add in extended Edwards coordinates — the
+shape the ed25519 side measures at 11.6 s — took 11.7 s for one Baby Jubjub multiplication and answered
+bit-identically to the engine, 20.0 s for `SIGN_MSG` once the identity's point is cached at load time and
+30.9 s if it is recomputed every signature, which is past what this reader waits for. That build is not
+what ships; the number is here because it sets the floor for a card that has only `BigNumberMath`, and
+because caching one public key per identity is what keeps such a card inside the reader's patience.
 
 The `keycard-math.jar` and `.cap` committed in this repository are the **software** build, because that
 is the one with nothing vendor about it: it compiles and installs anywhere and answers
@@ -311,8 +345,9 @@ python3 probe_identity.py                                        # the message i
 python3 bench_blake.py 400                                       # what each primitive costs
 ```
 
-The card needs `im.status.keycard.math` built for `jcop45`, which is what supplies the point
-multiplication; the two widths of Poseidon run on the `jcop4` build too, as measured above.
+The card needs `im.status.keycard.math` built for `jcop45` or for `jcop4`, either of which supplies the
+point multiplication — the first from a curve engine, the second out of a key agreement, as measured
+above. Poseidon at both widths runs on any of the three builds, the software one included.
 
 The `ref/` directory holds the reference material this work was checked against: circomlib and
 circomlibjs sources, Semaphore's TypeScript identity code, `vectors.json`, and the RAILGUN packages

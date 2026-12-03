@@ -65,6 +65,7 @@ def main():
     report('SIGN_MSG refuses an absent identity', sw == 0x6985, 'sw %04X' % sw)
 
     seconds = []
+    handed_in = []
     for prv in IDENTITIES:
         f = json.loads(subprocess.run(['node', os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                             'ref', 'railgun_sign.cjs'),
@@ -80,6 +81,14 @@ def main():
                [str(card_A[0]), str(card_A[1])] == f['A'], '%5.0f ms' % ms)
         report('%s: and the same key from semaphore.py' % prv[:4].hex(),
                card_A == sem.public_key(sem.secret_scalar(sem.prune(B.blake512(prv)[:32]))))
+
+        # The same signature with the scalars handed in, timed on this card in this run, so the cost of
+        # deriving them on the card is a difference of two numbers the card produced.
+        _, sw, ms = card.exchange(INS_SIGN, 0, int(f['s']).to_bytes(32, 'big')
+                                  + int(f['r']).to_bytes(32, 'big') + MESSAGES[0].to_bytes(32, 'big'),
+                                  expect=1)
+        if sw == 0x9000:
+            handed_in.append(ms)
 
         for msg in MESSAGES:
             got, sw, ms = sign_message(card, msg)
@@ -110,10 +119,10 @@ def main():
         report('%s: SIGN_MSG closed after the wipe' % prv[:4].hex(), sw == 0x6985, 'sw %04X' % sw)
 
     print()
-    print('  SIGN_MSG median %.0f ms over %d signatures; SIGN with the scalar handed in is 8 700 ms,'
-          % (statistics.median(seconds), len(seconds)))
-    print('  so deriving both hashes on the card costs about %.0f ms'
-          % (statistics.median(seconds) - 8700))
+    print('  SIGN_MSG median %.0f ms over %d signatures; the same signatures with the scalars handed in '
+          'median %.0f ms over %d, so deriving the scalar and the nonce on the card costs about %.0f ms'
+          % (statistics.median(seconds), len(seconds), statistics.median(handed_in), len(handed_in),
+             statistics.median(seconds) - statistics.median(handed_in)))
     print('%d/%d checks passed' % (TOTAL[0] - len(FAILS), TOTAL[0]))
     return 1 if FAILS else 0
 

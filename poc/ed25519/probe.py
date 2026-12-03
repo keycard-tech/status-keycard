@@ -78,10 +78,11 @@ WORK_BUDGET_MS = float(os.environ.get('PROBE_WORK_BUDGET_MS', '60000'))
 
 # Which im.status.keycard.math the card is running. Both builds have the same AID, version and API, so
 # nothing on the card says which one it holds and the run has to be told: guessing would let a missing
-# wrapper pass for the wrong reason. The three numbers are what INFO bytes 3 (ed25519), 4 (X25519) and
-# 5 (point multiplication) should report.
+# wrapper pass for the wrong reason. INFO byte 5 (point multiplication) is what a build owes; bytes 3
+# (ed25519) and 4 (X25519) are platform modules the package wraps where it finds them, and a platform can
+# simply not have them -- JCOP4 does not -- so they are reported rather than required.
 MATH_BUILD = os.environ.get('PROBE_MATH', 'jcop')
-MODULE_CAPS = {'jcop': (1, 1, 1), 'soft': (0, 0, 0)}
+MODULE_CAPS = {'jcop': (None, None, 1), 'soft': (0, 0, 0)}
 P25519 = 2**255 - 19
 
 # SLIP-0010 test vector 1, with the public keys the card has to produce
@@ -131,7 +132,10 @@ class Card:
 
     def close(self):
         try:
-            self.conn.disconnect(3)  # reset, so the next run and the next program get a clean card
+            # No argument: pyscard's disconnect takes none, and its default disposition unpowers the
+            # card, which is the reset the next run and the next program need. Passing one here was a
+            # TypeError the except below swallowed, so nothing was ever reset.
+            self.conn.disconnect()
         except Exception:
             pass
 
@@ -247,6 +251,10 @@ def resolve(pubkeys, signature, message):
 
 
 def main():
+    print('\n0. what this probe checks about its own arithmetic')
+    for name, ok in w255.validate() + w255.params_checks():
+        report(name, ok)
+
     card = Card()
 
     print('\n1. what the card allocated at install')
@@ -255,18 +263,21 @@ def main():
         sys.exit('INFO failed: %04X, %d bytes' % (sw, len(info)))
     have = (info[3], info[4], info[5])
     want = MODULE_CAPS[MATH_BUILD]
-    report('the card runs the %s math build' % MATH_BUILD, have == want,
+    report('the card runs the %s math build' % MATH_BUILD,
+           all(w is None or have[i] == w for i, w in enumerate(want)),
            'INFO[3..5]=%s, expected %s: load the other CAP or run with PROBE_MATH=%s'
            % (list(have), list(want), 'soft' if MATH_BUILD == 'jcop' else 'jcop'))
+    note('ed25519 signing through the library', 'present' if info[3] else 'absent')
+    note('X25519, however the package found one', 'present' if info[4] else 'absent')
     report('Edwards loop available', info[6] == 1)
-    report('native HMAC-SHA512', info[7] == 1)
+    note('HMAC-SHA512', 'native' if info[7] else 'the RFC 2104 route over SHA-512, checked by the derivation vectors')
     if not info[6]:
         sys.exit('\nnothing can derive a public key on this card')
 
     print('\n2. RFC 8032 signatures, through im.status.keycard.math.Ed25519')
     shim = info[3] == 1
     if not shim:
-        note('im.status.keycard.math.Ed25519', 'absent, which is what the software build gives')
+        note('im.status.keycard.math.Ed25519', 'absent, this math build has no ed25519 at all')
         host = None
     else:
         for seed_hex, msg_hex in RFC8032:
@@ -282,10 +293,17 @@ def main():
         pub = host.public_key().public_bytes_raw()
         signature = host.sign(msg)
         out, sw = card.exchange(INS_ED_SHIM_VERIFY, 0, 0, pub + signature + msg, expect=1)
-        report('verifies what a host signed', sw == 0x9000 and out[0] == 1, 'sw=%04X' % sw)
-        out, sw = card.exchange(INS_ED_SHIM_VERIFY, 0, 0,
-                                pub + bytes(64) + msg, expect=1)
-        report('refuses a signature of zeroes', sw == 0x9000 and out[0] == 0, 'sw=%04X' % sw)
+        if sw == 0x6A81:
+            # Signing multiplies the base point, which is the one thing the platform cannot get wrong.
+            # Verification would multiply a point of the caller's choosing, and the platform answers a
+            # point outside the r-subgroup with a different point and no exception, so a verifier has
+            # to establish membership first. Absent is the honest answer until that exists.
+            note('verification', 'not offered by this route, SW_FUNC_NOT_SUPPORTED')
+        else:
+            report('verifies what a host signed', sw == 0x9000 and out[0] == 1, 'sw=%04X' % sw)
+            out, sw = card.exchange(INS_ED_SHIM_VERIFY, 0, 0,
+                                    pub + bytes(64) + msg, expect=1)
+            report('refuses a signature of zeroes', sw == 0x9000 and out[0] == 0, 'sw=%04X' % sw)
 
         _, sw, ms = card.timed(INS_ED_SHIM_SIGN, 0, 0, raw + msg, expect=1)
         note('one signature on this card', '%.0f ms' % ms)
@@ -293,7 +311,7 @@ def main():
     path_keys = info[4] == 1 and info[5] == 1
     print('\n3. SLIP-0010 on card, public key via the X25519 ladder')
     if not path_keys:
-        note('SLIP-0010 path keys', 'needs the ladder and the point multiplication, neither of which the software build has')
+        note('SLIP-0010 path keys', 'needs the platform ladder next to the point multiplication')
     else:
         out, sw = card.exchange(INS_LOAD_SEED, 0, 0, SLIP10_SEED, expect=1)
         report('LOAD_SEED', sw == 0x9000, 'sw=%04X' % sw)
@@ -308,8 +326,8 @@ def main():
                    sw == 0x9000 and expected in edwards_candidates(u), 'sw=%04X' % sw)
 
     print('\n4. end to end: derive, sign a 32-byte digest, recover the address key')
-    if not path_keys:
-        note('end to end', 'the path key and the public key SIGN answers with are both unavailable')
+    if not (path_keys and info[3]):
+        note('end to end', 'SIGN needs an ed25519 to sign with, which this build does not have')
     else:
         digest = hashlib.sha256(b'keycard ed25519 tx').digest()
         path = [0x80000000, 0x800001f5]  # m/0H/501H, the Solana coin type
@@ -347,12 +365,20 @@ def main():
         print('    SET_PATH, 2 levels                %6.0f ms' % ms)
         _, _, ms = card.timed(INS_DERIVE_PUBKEY, expect=1)
         print('    DERIVE_PUBKEY (1 ladder)          %6.0f ms' % ms)
-        _, _, ms = card.timed(INS_SIGN, 0, 0, digest, expect=1)
-        print('    SIGN                              %6.0f ms' % ms)
+        if info[3]:
+            _, _, ms = card.timed(INS_SIGN, 0, 0, digest, expect=1)
+            print('    SIGN                              %6.0f ms' % ms)
+        if info[4]:
+            alice = bytes.fromhex('77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a')
+            bob_pub = bytes.fromhex('de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f')
+            _, _, ms = card.timed(INS_X25519, 0, 0, alice + bob_pub, expect=1)
+            print('    X25519 shared secret              %6.0f ms' % ms)
+            _, _, ms = card.timed(INS_X25519, 1, 0, alice, expect=1)
+            print('    X25519 public value               %6.0f ms' % ms)
 
     print('\n6. X25519 (RFC 7748), for a future ECDH')
     if info[4] != 1:
-        note('wrapper', 'absent, which is what the software build gives')
+        note('wrapper', 'absent, the platform has no Curve25519 module to wrap')
     else:
         alice = bytes.fromhex('77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a')
         bob_priv = bytes.fromhex('5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb')
@@ -360,15 +386,14 @@ def main():
         shared = bytes.fromhex('4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742')
         alice_pub = X25519PrivateKey.from_private_bytes(alice).public_key().public_bytes_raw()
 
-        out, sw = card.exchange(INS_X25519, 0, 0, alice + bob_pub, expect=1)
+        out, sw, ms = card.timed(INS_X25519, 0, 0, alice + bob_pub, expect=1)
         report('RFC 7748 6.1, Alice to Bob', sw == 0x9000 and out == shared,
-               'sw=%04X %s' % (sw, out[:12].hex()))
+               '%.0f ms sw=%04X' % (ms, sw))
         out, sw = card.exchange(INS_X25519, 0, 0, bob_priv + alice_pub, expect=1)
-        report('RFC 7748 6.1, Bob to Alice', sw == 0x9000 and out == shared,
-               'sw=%04X %s' % (sw, out[:12].hex()))
-        out, sw = card.exchange(INS_X25519, 1, 0, alice, expect=1)
+        report('RFC 7748 6.1, Bob to Alice', sw == 0x9000 and out == shared, 'sw=%04X' % sw)
+        out, sw, ms = card.timed(INS_X25519, 1, 0, alice, expect=1)
         report('P1 1 gives the public value of a scalar', sw == 0x9000 and out == alice_pub,
-               'sw=%04X %s' % (sw, out[:12].hex()))
+               '%.0f ms sw=%04X' % (ms, sw))
 
         both = True
         for _ in range(3):
@@ -390,17 +415,21 @@ def main():
                sw == 0x9000 and out == X25519PrivateKey.from_private_bytes(priv)
                .exchange(X25519PublicKey.from_public_bytes(high)), 'sw=%04X %s' % (sw, out[:12].hex()))
 
-        for label, peer_bytes in (('all zero', bytes(32)),
-                                  ('the prime itself', P25519.to_bytes(32, 'little'))):
-            out, sw = card.exchange(INS_X25519, 0, 0, priv + peer_bytes, expect=1)
-            try:
-                host_says = X25519PrivateKey.from_private_bytes(priv) \
-                    .exchange(X25519PublicKey.from_public_bytes(peer_bytes)).hex()[:24]
-            except ValueError:
-                host_says = 'it refuses to compute it'
-            # 6F00 is the module's CryptoException reaching the host unmapped, because nothing between
-            # them catches it: the applet that uses this will have to.
-            note('a peer of %s' % label, 'card sw=%04X, host %s' % (sw, host_says))
+        # The peers the cofactor kills have no product to hand back, since the answer is the point at
+        # infinity. The four u values are the whole of the 8-torsion, so between them and the two off
+        # the curve these are every peer that cannot be multiplied. What is checked is that the card
+        # answers each of them and is still itself afterwards.
+        for i, value in enumerate(w255.SMALL_ORDER_U):
+            out, sw = card.exchange(INS_X25519, 0, 0, priv + value.to_bytes(32, 'little'), expect=1)
+            note('peer, small order %d' % i, 'card sw=%04X' % sw)
+        for label, value in (('u=2', 2), ('u=5', 5)):
+            out, sw = card.exchange(INS_X25519, 0, 0, priv + value.to_bytes(32, 'little'), expect=1)
+            note('peer %s, on no curve' % label, 'card sw=%04X' % sw)
+
+        out, sw = card.exchange(INS_X25519, 1, 0, priv, expect=1)
+        report('six hostile peers and the card is still itself',
+               sw == 0x9000 and out == X25519PrivateKey.from_private_bytes(priv)
+               .public_key().public_bytes_raw(), 'sw=%04X' % sw)
 
     print('\n7. on-card Edwards derivation, which needs nothing but modular arithmetic')
     one_op = {}
@@ -498,6 +527,10 @@ def main():
         note('the point multiplication', 'absent, the applet derives with its own Edwards loop')
     else:
         report('math package exports the point multiplication', True)
+
+        # These vectors are keys of one particular seed, and the sections that load it are gated on
+        # platform modules a card may not have, so this one loads its own.
+        card.exchange(INS_LOAD_SEED, 0, 0, SLIP10_SEED, expect=1)
 
         for i in range(4):
             seed = os.urandom(32)

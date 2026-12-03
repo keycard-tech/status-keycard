@@ -18,10 +18,10 @@ its final inversion is a single 21 s command, past what a reader waits for (see 
 - the X25519 ladder, through `im.status.keycard.math.X25519`. ~370 ms for a path key, but it throws
 the sign of x away, so the host needs a square root and a signature to choose between two candidates.
 
-`Field25519` holds the arithmetic all of them share: the modulus, the inversion chain, the operand
-discipline. `probe.py` drives the applet over PC/SC and checks every answer against the
-`cryptography` package, against the SLIP-0010 and RFC 8032 vectors, and against the other two
-routes, so one implementation's mistake cannot agree with itself.
+`Field25519`, the applet's own over `BigNumberMath`, holds the arithmetic the two derivation routes
+share: the modulus, the inversion chain, the operand discipline. `probe.py` drives the applet over PC/SC
+and checks every answer against the `cryptography` package, against the SLIP-0010 and RFC 8032 vectors,
+and against the other two routes, so one implementation's mistake cannot agree with itself.
 
     ./build.sh      # javac + JavaCard converter; JAVA_HOME must point at a JDK 11
     ./deploy.sh     # gp --load and --create, then the probe (GP_JAR, KEYCARD_GP_MAC_KEY)
@@ -40,14 +40,23 @@ it is stuck and quits instead of hanging; 0 turns it off), `PROBE_MATH=jcop|soft
 Needs pyscard and `cryptography` (50.x used). `deploy.sh` passes the GP key on the command line, so
 use a throwaway value on a shared machine.
 
-The point multiplication needs the **JCOP** build of `im.status.keycard.math`, which is where
-`CurveMath` has something to delegate to. The software build shares the AID, the API and the export
+The point multiplication needs a **JCOP** build of `im.status.keycard.math`, which is where `CurveMath`
+has something to delegate to — a curve engine on the `jcop45` target, a point-returning key agreement on
+the `jcop4` one. The software build shares the AID, the API and the export
 file, runs modular arithmetic on an RSA engine, and answers `SW_FUNC_NOT_SUPPORTED` for the point
 multiplication — which is what makes the applet fall back instead of failing to install, and that
 path is tested: `INFO` reports the capability as absent, `B8` still derives, `BA` and `DA` answer
 `6A81`.
 
-    cd the math package repository && ./gradlew build -Pim.status.keycard.target=jcop45   # JCOP
+On a JCOP 4 card, whose build is the JCOP4 one, `INFO` reports both an ed25519 and an X25519 anyway,
+because both have a route through the point multiplication rather than through a module: 1.1 s for a
+signature and 1.1 s for a shared secret, against the module's 614 ms and 61 ms. Verification is the one
+thing that route does not have, because it multiplies a point the caller supplies — which is where the
+platform's behaviour on points outside the subgroup bites — so `DE` answers `6A81` there and the probe
+reports it as absent rather than failed.
+
+    cd the math package repository && ./gradlew build -Pim.status.keycard.target=jcop45   # curve engine
+    cd the math package repository && ./gradlew build -Pim.status.keycard.target=jcop4    # key agreement
     cd ../../keycard-math-soft && ./gradlew build                                     # software
 
     gp --delete A000000804000901; gp --delete A0000008040009   # this package imports math
