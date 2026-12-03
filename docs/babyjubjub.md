@@ -325,8 +325,11 @@ What that needed, which the card did not have:
 - **Multiplying a point that is not the generator.** Not new arithmetic: `CurveMath.pointMultiply` takes
   the point as an argument — that is how X25519 multiplies peers — and the isogeny carries the scalar
   across, `[k]φ(P) = φ([k]P)`, so `Weierstrass25519.decode` plus `multiplyDecoded` is the platform
-  multiply with an ed25519 encoding on each side. Point addition, which neither function needs, is still
-  not implemented anywhere.
+  multiply with an ed25519 encoding on each side. Point addition is not needed by either function here,
+  but it is now implemented anyway, in Jacobian coordinates on the Weierstrass image, for the sums a
+  spend signature is made of
+  ([sums of products](ed25519.md#sums-of-products)); doing it the obvious way, in the coordinates the
+  coins use, costs one inversion per product summed.
 - **Inverting mod `n`.** Fermat, `a^(n−2)`, walked as 252 squarings and 72 multiplications. It is worth
   recording which alternative lost: binary extended Euclid does no modular multiplication at all —
   compares, shifts and subtracts on 32 bytes — which looks like the cheap option on a card with a
@@ -410,7 +413,12 @@ message built as a transaction's is; t=3 is on the card beside t=6 (`probe_t3.py
    and blinding that multiplies arbitrary points and inverts scalars mod `n`. What that needed beyond RFC
    8032 and X25519 is in [the viewing path](#the-viewing-path), measured against the engine itself.
    Promoting it into the math package is the open half, and AES-GCM is already in `KeycardApplet`.
-3. The multiply on the build of the math package for platforms with no native curve multiplication — item 5 of
+3. **Point addition on BabyJubjub.** It exists for ed25519 — 24-27 ms per addition, and `[a]P + [b]Q` for
+   4.19 s of decodes and encodes ([sums of products](ed25519.md#sums-of-products)) — over `F_p`. The same
+   code with the modulus swapped for `r` would let the card check a Semaphore or RAILGUN bJJ signature
+   (`R + 8cA`) and verify a point the host supplied, which is the one verification the card can do with
+   hashes it already has: Poseidon is on the card and so is SHA-256.
+4. The multiply on the build of the math package for platforms with no native curve multiplication — item 5 of
    [ed25519](ed25519.md#next).
 
 ## Checks

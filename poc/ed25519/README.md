@@ -119,6 +119,8 @@ one costs a `6A80` on the dependent package and a slow afternoon finding out why
 | `E6` ED_MULT_POINT | | point encoding then 32-byte scalar, big-endian | the product, encoded again |
 | `E8` NOTE_KEY | | blinded point, shared random, sender random | `unblindNoteKey` |
 | `EA` SHARED_KEY | | private viewing key, blinded point | `getSharedSymmetricKey` |
+| `EC` ED_ADD | | P then Q encodings, then n in P2, then nothing | the accumulator `P + nQ`, encoded |
+| `EE` ED_COMBO | | point, scalar, point, scalar, scalars big-endian | `[a]P + [b]Q`, encoded |
 | `F8` MEM | | | free transient and persistent memory in this applet |
 
 `D0` is how a field operation gets timed without the APDU round trip dominating — a single operation

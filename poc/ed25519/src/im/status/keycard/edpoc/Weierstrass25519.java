@@ -137,6 +137,26 @@ class Weierstrass25519 {
   private byte[] slot;
   private byte[] scalar;
 
+  /* The accumulator of a sum, in Jacobian coordinates: (X/Z^2, Y/Z^3) standing for one point. */
+  private static final short J_X = 0;
+  private static final short J_Y = FE_LEN;
+  private static final short J_Z = (short)(FE_LEN * 2);
+
+  private static final short A_X = 0;
+  private static final short A_Y = FE_LEN;
+
+  private static final short T0 = 0;
+  private static final short T1 = FE_LEN;
+  private static final short T2 = (short)(FE_LEN * 2);
+  private static final short T3 = (short)(FE_LEN * 3);
+  private static final short T4 = (short)(FE_LEN * 4);
+  private static final short T5 = (short)(FE_LEN * 5);
+  private static final short T6 = (short)(FE_LEN * 6);
+
+  private byte[] jac;
+  private byte[] addend;
+  private byte[] tmp;
+
   /**
    * Builds the curve on the card. On a math package without the point multiplication this throws
    * ISOException SW_FUNC_NOT_SUPPORTED, which the applet catches once and answers with the Edwards
@@ -149,6 +169,9 @@ class Weierstrass25519 {
     src = JCSystem.makeTransientByteArray(POINT_LEN, JCSystem.CLEAR_ON_DESELECT);
     slot = JCSystem.makeTransientByteArray((short)(FE_LEN * 5), JCSystem.CLEAR_ON_DESELECT);
     scalar = JCSystem.makeTransientByteArray(FE_LEN, JCSystem.CLEAR_ON_DESELECT);
+    jac = JCSystem.makeTransientByteArray((short)(FE_LEN * 3), JCSystem.CLEAR_ON_DESELECT);
+    addend = JCSystem.makeTransientByteArray((short)(FE_LEN * 2), JCSystem.CLEAR_ON_DESELECT);
+    tmp = JCSystem.makeTransientByteArray((short)(FE_LEN * 7), JCSystem.CLEAR_ON_DESELECT);
   }
 
   /**
@@ -167,15 +190,59 @@ class Weierstrass25519 {
    * without any ed25519 arithmetic.
    */
   void multiplyDecoded(byte[] scalarLE, short scalarOff, byte[] outLE, short outOff) {
-    prepareScalar(scalarLE, scalarOff);
-    curve.pointMultiply(src, (short)0, scalar, (short)0, point, (short)0);
+    multiplyRaw(scalarLE, scalarOff);
     encode(outLE, outOff);
   }
 
   /**
-   * An ed25519 encoding to the point it names, left in the engine's own buffer, with the coordinates
-   * written out big-endian as x then y for whoever asked. The sign bit is the top bit of the last
-   * little-endian byte and is the only thing that tells the two roots apart.
+   * Two scalar multiplications and their sum: [a]P + [b]Q, encodings in and out. This is the shape a
+   * verification is (sB - cA) and the shape every member of a ring signature is (sG + cP), and it is
+   * the reason addition lives here rather than in the Edwards domain: the engine's products arrive as
+   * affine points on the Weierstrass image, and taking each of them back through the map to Edwards
+   * to add them and forward again would spend an inversion per point. In Jacobian coordinates the sum
+   * needs no division at all and the one inversion goes to the point that leaves the card.
+   */
+  void combo(byte[] encP, short pOff, byte[] scalarLE, short sOff,
+             byte[] encQ, short qOff, byte[] scalarLE2, short s2Off,
+             byte[] outLE, short outOff) {
+    decode(encP, pOff, null, (short)0);
+    multiplyRaw(scalarLE, sOff);
+    Util.arrayCopyNonAtomic(point, PX, jac, J_X, FE_LEN);
+    Util.arrayCopyNonAtomic(point, PY, jac, J_Y, FE_LEN);
+    Util.arrayCopyNonAtomic(ONE, (short)0, jac, J_Z, FE_LEN);
+
+    decode(encQ, qOff, null, (short)0);
+    multiplyRaw(scalarLE2, s2Off);
+
+    jacAddAffine(point, PX, point, PY);
+    encodeSum(outLE, outOff);
+  }
+
+  /** The sum starts at P, and Q is what gets added to it, both as encodings. */
+  void prepareAdd(byte[] encP, short pOff, byte[] encQ, short qOff) {
+    decode(encP, pOff, null, (short)0);
+    Util.arrayCopyNonAtomic(src, PX, jac, J_X, FE_LEN);
+    Util.arrayCopyNonAtomic(src, PY, jac, J_Y, FE_LEN);
+    Util.arrayCopyNonAtomic(ONE, (short)0, jac, J_Z, FE_LEN);
+
+    decode(encQ, qOff, null, (short)0);
+    Util.arrayCopyNonAtomic(src, PX, addend, A_X, FE_LEN);
+    Util.arrayCopyNonAtomic(src, PY, addend, A_Y, FE_LEN);
+  }
+
+  short addTimes(short times) {
+    for (short i = 0; i < times; i++) {
+      jacAddAffine(addend, A_X, addend, A_Y);
+    }
+
+    return times;
+  }
+
+  /**
+      * An ed25519 encoding to the point it names, left in the engine's own buffer, with the coordinates
+   * written out big-endian as x then y for whoever asked -- or into nothing, when the caller only
+   * wants the point. The sign bit is the top bit of the last little-endian byte and is the only thing
+   * that tells the two roots apart.
    */
   void decode(byte[] encLE, short encOff, byte[] outXY, short xyOff) {
     short sign = (short)((encLE[(short)(encOff + FE_LEN - 1)] >>> 7) & 1);
@@ -203,8 +270,10 @@ class Weierstrass25519 {
       field.difference(slot, INV_Y, Field25519.FIELD_P, (short)0, slot, INV_Y);
     }
 
-    Util.arrayCopyNonAtomic(slot, INV_Y, outXY, xyOff, FE_LEN);
-    Util.arrayCopyNonAtomic(slot, U, outXY, (short)(xyOff + FE_LEN), FE_LEN);
+    if (outXY != null) {
+      Util.arrayCopyNonAtomic(slot, INV_Y, outXY, xyOff, FE_LEN);
+      Util.arrayCopyNonAtomic(slot, U, outXY, (short)(xyOff + FE_LEN), FE_LEN);
+    }
 
     Util.arrayCopyNonAtomic(slot, INV_Y, slot, EDWARDS_Y, FE_LEN);
     field.sum(slot, INV_U1, slot, U, ONE, (short)0);
@@ -233,6 +302,128 @@ class Weierstrass25519 {
     if (field.isZero(scalar, (short)0)) {
       ISOException.throwIt(SW_SCALAR_IS_ZERO);
     }
+  }
+
+  /** decode()'s point times a scalar, left affine in the engine's buffer. */
+  private void multiplyRaw(byte[] scalarLE, short scalarOff) {
+    prepareScalar(scalarLE, scalarOff);
+    curve.pointMultiply(src, (short)0, scalar, (short)0, point, (short)0);
+  }
+
+  /**
+   * acc = acc + (x2, y2), the added point affine and the accumulator Jacobian, which is the cheaper
+   * half of the pair: eleven multiplications and no inversion, since Z2 is one.
+   *
+   * H = 0 with R = 0 is the doubling this formula does not cover, and H = 0 with R nonzero is P + (-P),
+   * the point at infinity, which has no coordinates to return.
+   */
+  private void jacAddAffine(byte[] x2, short x2Off, byte[] y2, short y2Off) {
+    Util.arrayCopyNonAtomic(jac, J_Z, tmp, T0, FE_LEN);
+    field.mul(tmp, T0, tmp, T0);
+    field.product(tmp, T1, x2, x2Off, tmp, T0);
+    field.product(tmp, T2, y2, y2Off, tmp, T0);
+    field.mul(tmp, T2, jac, J_Z);
+    field.difference(tmp, T3, tmp, T1, jac, J_X);
+    field.difference(tmp, T4, tmp, T2, jac, J_Y);
+
+    if (field.isZero(tmp, T3)) {
+      if (field.isZero(tmp, T4)) {
+        jacDouble();
+        return;
+      }
+
+      ISOException.throwIt(SW_TRANSFORM_UNDEFINED);
+    }
+
+    field.product(tmp, T5, tmp, T3, tmp, T3);
+    field.product(tmp, T6, tmp, T3, tmp, T5);
+    field.product(tmp, T1, jac, J_X, tmp, T5);
+    field.product(tmp, T0, tmp, T4, tmp, T4);
+    field.difference(tmp, T0, tmp, T0, tmp, T6);
+    field.sum(jac, J_X, tmp, T1, tmp, T1);
+    field.difference(jac, J_X, tmp, T0, jac, J_X);
+
+    field.difference(tmp, T2, tmp, T1, jac, J_X);
+    field.mul(tmp, T2, tmp, T4);
+    field.mul(tmp, T6, jac, J_Y);
+    field.difference(jac, J_Y, tmp, T2, tmp, T6);
+    field.mul(jac, J_Z, tmp, T3);
+  }
+
+  /** acc = 2 acc, generic a because the Weierstrass image of ed25519 has no special coefficient. */
+  private void jacDouble() {
+    field.product(tmp, T0, jac, J_X, jac, J_X);
+    field.product(tmp, T1, jac, J_Y, jac, J_Y);
+    field.product(tmp, T2, jac, J_Z, jac, J_Z);
+    field.product(tmp, T5, tmp, T1, tmp, T1);
+
+    field.sum(tmp, T3, jac, J_X, tmp, T1);
+    field.mul(tmp, T3, tmp, T3);
+    field.difference(tmp, T3, tmp, T3, tmp, T0);
+    field.sub(tmp, T3, tmp, T5);
+    field.sum(tmp, T3, tmp, T3, tmp, T3);
+
+    field.product(tmp, T4, tmp, T2, tmp, T2);
+    field.mul(tmp, T4, PARAMS, FE_LEN);
+    field.sum(tmp, T6, tmp, T0, tmp, T0);
+    field.add(tmp, T6, tmp, T0);
+    field.add(tmp, T4, tmp, T6);
+
+    /* 8 YYYY and 2 Y Z while Y and Z are still the old ones. */
+    field.sum(tmp, T1, tmp, T5, tmp, T5);
+    field.sum(tmp, T1, tmp, T1, tmp, T1);
+    field.sum(tmp, T1, tmp, T1, tmp, T1);
+    field.product(tmp, T6, jac, J_Y, jac, J_Z);
+    field.sum(tmp, T6, tmp, T6, tmp, T6);
+
+    field.product(jac, J_X, tmp, T4, tmp, T4);
+    field.sum(tmp, T2, tmp, T3, tmp, T3);
+    field.sub(jac, J_X, tmp, T2);
+
+    field.difference(tmp, T3, tmp, T3, jac, J_X);
+    field.mul(tmp, T3, tmp, T4);
+    field.difference(jac, J_Y, tmp, T3, tmp, T1);
+    Util.arrayCopyNonAtomic(tmp, T6, jac, J_Z, FE_LEN);
+  }
+
+  /**
+   * The accumulated point as an ed25519 encoding.
+   *
+   *   u = X/Z^2 - A/3 = (X - (A/3)Z^2) / Z^2 = U/Z^2
+   *
+   * so the map's two denominators are U + Z^2 and Y, and one inverted product serves both -- which is
+   * what keeps a sum of n points at one division however many were added.
+   */
+  void encodeSum(byte[] outLE, short outOff) {
+    if (field.isZero(jac, J_Z)) {
+      ISOException.throwIt(SW_TRANSFORM_UNDEFINED);
+    }
+
+    Util.arrayCopyNonAtomic(jac, J_Z, tmp, T0, FE_LEN);
+    field.mul(tmp, T0, tmp, T0);
+    field.product(tmp, T1, MAP_A_OVER_3, (short)0, tmp, T0);
+    field.difference(tmp, T1, jac, J_X, tmp, T1);
+
+    field.sum(tmp, T2, tmp, T1, tmp, T0);
+
+    if (field.isZero(tmp, T2) || field.isZero(jac, J_Y)) {
+      ISOException.throwIt(SW_TRANSFORM_UNDEFINED);
+    }
+
+    field.product(tmp, T3, tmp, T2, jac, J_Y);
+    field.invert(tmp, T3);
+    field.product(tmp, T4, tmp, T3, jac, J_Y);
+    field.product(tmp, T5, tmp, T3, tmp, T2);
+
+    field.difference(tmp, T2, tmp, T1, tmp, T0);
+    field.mul(tmp, T2, tmp, T4);
+
+    field.mul(tmp, T1, MAP_L, (short)0);
+    field.mul(tmp, T1, jac, J_Z);
+    field.mul(tmp, T1, tmp, T5);
+
+    Field25519.reverseInto(tmp, T2, outLE, outOff);
+    outLE[(short)(outOff + FE_LEN - 1)] |= (byte)((tmp[(short)(T1 + FE_LEN - 1)] & 1) << 7);
   }
 
   /** The product, as an ed25519 encoding: the map back, with one inversion for both denominators. */

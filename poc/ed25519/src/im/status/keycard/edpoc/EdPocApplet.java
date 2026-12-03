@@ -45,6 +45,8 @@ public class EdPocApplet extends Applet {
   static final byte INS_ED_MULT_POINT = (byte)0xE6;
   static final byte INS_NOTE_KEY = (byte)0xE8;
   static final byte INS_SHARED_KEY = (byte)0xEA;
+  static final byte INS_ED_ADD = (byte)0xEC;
+  static final byte INS_ED_COMBO = (byte)0xEE;
   static final byte INS_MEM = (byte)0xF8;
 
   /** Hand the 32 bytes to setS() unchanged. */
@@ -321,6 +323,12 @@ public class EdPocApplet extends Applet {
         break;
       case INS_SHARED_KEY:
         sharedKey(apdu);
+        break;
+      case INS_ED_ADD:
+        edAdd(apdu);
+        break;
+      case INS_ED_COMBO:
+        edCombo(apdu);
         break;
       case INS_MEM:
         memory(apdu);
@@ -747,6 +755,74 @@ public class EdPocApplet extends Applet {
     field.mulMod(scratch, off, TWO_256_MOD_N, (short)0, W_ORDER_N, (short)0);
     field.reduce(scratch, (short)(off + FE_LEN), W_ORDER_N, (short)0);
     field.addMod(scratch, off, scratch, (short)(off + FE_LEN), W_ORDER_N, (short)0);
+  }
+
+  /**
+   * Jacobian accumulation, measured by its slope: one addition on its own is smaller than the round
+   * trip that would ask for it, exactly as with D0 FIELD.
+   *
+   * P1 0: P then Q, 64 bytes of encodings; the accumulator starts at P.
+   * P1 1: P2 additions of Q, answering with the number performed.
+   * P1 2: the accumulator, encoded.
+   */
+  private void edAdd(APDU apdu) {
+    byte[] buf = apdu.getBuffer();
+    byte phase = buf[ISO7816.OFFSET_P1];
+
+    if (w255 == null) {
+      ISOException.throwIt(ISO7816.SW_FUNC_NOT_SUPPORTED);
+    }
+
+    if (phase == 0) {
+      if (incomingLength(buf) != (short)(FE_LEN * 2)) {
+        ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+      }
+
+      w255.prepareAdd(buf, ISO7816.OFFSET_CDATA, buf, (short)(ISO7816.OFFSET_CDATA + FE_LEN));
+
+      return;
+    }
+
+    if (phase == 1) {
+      if (incomingLength(buf) != 0) {
+        ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+      }
+
+      Util.setShort(buf, (short)0, w255.addTimes((short)(buf[ISO7816.OFFSET_P2] & 0xff)));
+      apdu.setOutgoingAndSend((short)0, (short)2);
+
+      return;
+    }
+
+    if (phase == 2) {
+      w255.encodeSum(buf, (short)0);
+      apdu.setOutgoingAndSend((short)0, FE_LEN);
+
+      return;
+    }
+
+    ISOException.throwIt(ISO7816.SW_INCORRECT_P1P2);
+  }
+
+  /** [a]P + [b]Q: two multiplications and a sum, encoded once. Points and big-endian scalars. */
+  private void edCombo(APDU apdu) {
+    byte[] buf = apdu.getBuffer();
+    short data = ISO7816.OFFSET_CDATA;
+
+    if (w255 == null) {
+      ISOException.throwIt(ISO7816.SW_FUNC_NOT_SUPPORTED);
+    }
+
+    if (incomingLength(buf) != (short)(FE_LEN * 4)) {
+      ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+    }
+
+    Field25519.reverseInto(buf, (short)(data + FE_LEN), scratch, VIEW_A_OFF);
+    Field25519.reverseInto(buf, (short)(data + FE_LEN * 3), scratch, VIEW_SCALAR_LE_OFF);
+
+    w255.combo(buf, data, scratch, VIEW_A_OFF, buf, (short)(data + FE_LEN * 2),
+               scratch, VIEW_SCALAR_LE_OFF, buf, (short)0);
+    apdu.setOutgoingAndSend((short)0, FE_LEN);
   }
 
   /** The current path's public key, through the point multiplication. */
