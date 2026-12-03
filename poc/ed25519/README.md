@@ -26,6 +26,7 @@ and against the other two routes, so one implementation's mistake cannot agree w
     ./build.sh      # javac + JavaCard converter; JAVA_HOME must point at a JDK 11
     ./deploy.sh     # gp --load and --create, then the probe (GP_JAR, KEYCARD_GP_MAC_KEY)
     python3 probe.py  # probe alone, card must be in a reader
+    python3 probe_viewing.py  # the RAILGUN viewing path, checked against the engine's own functions
 
 A reader stops waiting for a block long before the card stops working on it: on this ACR39U an 11.4 s
 command answers and a 15 s one comes back `SCARD_E_NOT_TRANSACTED`, with the reader needing a
@@ -77,6 +78,12 @@ one costs a `6A80` on the dependent package and a slow afternoon finding out why
   host-side variant of the map. It also reads those constants back out of the Java file it generated
   them into, since a byte emitted on the wrong line is a wrong key and not an error. Run it on its
   own: 15 checks, no card.
+- `InvertMod` modular inverse for a modulus that is not the field, by Fermat: Euclid's byte loop
+  measured 16 s where the hardware reducer's exponentiation takes 0.58 s.
+- `ref/railgun_view.cjs` the RAILGUN engine's own `getNoteBlindingKeys`, `unblindNoteKey` and
+  `getSharedSymmetricKey`, reached through the installed package, and `vectors_viewing.json` what they
+  said for the vectors `probe_viewing.py` sends. `cd ref && npm install && node railgun_view.cjs
+  vectors 8 > vectors_viewing.json`.
 - `build/` generated, ignored. Everything the build produces is under it.
 - `../../keycard-math/` — the `.jar`, `.cap` and `.exp` committed in this repository are the **software**
   build, so a clone compiles against something with nothing vendor about it. The measurements in
@@ -107,6 +114,11 @@ one costs a `6A80` on the dependent package and a slow afternoon finding out why
 | `DC` ED_SHIM_SIGN | | 32-byte seed then message | 64-byte RFC 8032 signature |
 | `DE` ED_SHIM_VERIFY | | public key, signature, message | one byte |
 | `E0` X25519 | secret / public | 32-byte secret and 32-byte peer, or just the secret, RFC 7748 order | shared secret, or the public value of the secret |
+| `E2` ED_DECODE | | 32-byte ed25519 point encoding | its coordinates, x then y, big-endian |
+| `E4` SCALAR_INVERT | | 32-byte scalar, big-endian | its inverse mod n |
+| `E6` ED_MULT_POINT | | point encoding then 32-byte scalar, big-endian | the product, encoded again |
+| `E8` NOTE_KEY | | blinded point, shared random, sender random | `unblindNoteKey` |
+| `EA` SHARED_KEY | | private viewing key, blinded point | `getSharedSymmetricKey` |
 | `F8` MEM | | | free transient and persistent memory in this applet |
 
 `D0` is how a field operation gets timed without the APDU round trip dominating — a single operation

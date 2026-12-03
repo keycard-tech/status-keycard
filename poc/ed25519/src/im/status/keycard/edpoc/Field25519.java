@@ -24,9 +24,20 @@ class Field25519 {
   };
 
   /*
-   * Powers held for the inversion chain. Only invert() reads or writes them, and they are transient
-   * rather than fields: the same chain on the persistent heap measured 2.4x slower on this card,
-   * because every intermediate is then a write to Flash.
+   * sqrt(-1), reached as 2^((p-1)/4). p is 5 mod 8, so the exponent (p+3)/8 lands on a square root
+   * or on one multiplied by this, and a single multiply settles which.
+   */
+  static final byte[] SQRT_M1 = {
+    (byte)0x2b, (byte)0x83, (byte)0x24, (byte)0x80, (byte)0x4f, (byte)0xc1, (byte)0xdf, (byte)0x0b,
+    (byte)0x2b, (byte)0x4d, (byte)0x00, (byte)0x99, (byte)0x3d, (byte)0xfb, (byte)0xd7, (byte)0xa7,
+    (byte)0x2f, (byte)0x43, (byte)0x18, (byte)0x06, (byte)0xad, (byte)0x2f, (byte)0xe4, (byte)0x78,
+    (byte)0xc4, (byte)0xee, (byte)0x1b, (byte)0x27, (byte)0x4a, (byte)0x0e, (byte)0xa0, (byte)0xb0
+  };
+
+  /*
+   * Powers held for the exponentiation chain. Only invert() and sqrt() read or write them, and they
+   * are transient rather than fields: the same chain on the persistent heap measured 2.4x slower on
+   * this card, because every intermediate is then a write to Flash.
    */
   private static final short CHAIN_X = 0;
   private static final short CHAIN_ACC = FE_LEN;
@@ -106,28 +117,7 @@ class Field25519 {
    * 0.55 s for a public key, which is why the chain is worth the eleven saved powers.
    */
   void invert(byte[] buf, short off) {
-    Util.arrayCopyNonAtomic(buf, off, chain, CHAIN_X, FE_LEN);
-    Util.arrayCopyNonAtomic(buf, off, chain, CHAIN_ACC, FE_LEN);
-
-    for (short i = 1; i < 5; i++) {
-      mul(chain, CHAIN_ACC, chain, CHAIN_ACC);
-      mul(chain, CHAIN_ACC, chain, CHAIN_X);
-    }
-
-    keep(CHAIN_P5);
-    shift((short)5, CHAIN_P5);
-    keep(CHAIN_P10);
-    shift((short)10, CHAIN_P10);
-    keep(CHAIN_P20);
-    shift((short)20, CHAIN_P20);
-    keep(CHAIN_P40);
-    shift((short)10, CHAIN_P10);
-    keep(CHAIN_P50);
-    shift((short)50, CHAIN_P50);
-    keep(CHAIN_P100);
-    shift((short)100, CHAIN_P100);
-    keep(CHAIN_P200);
-    shift((short)50, CHAIN_P50);
+    chainTo250(buf, off);
 
     for (short i = 0; i < 5; i++) {
       mul(chain, CHAIN_ACC, chain, CHAIN_ACC);
@@ -153,6 +143,64 @@ class Field25519 {
     mul(chain, CHAIN_ACC, chain, other);
   }
 
+  /** chain[CHAIN_ACC] = buf^(2^250 - 1), the prefix both exponentiations share. */
+  private void chainTo250(byte[] buf, short off) {
+    Util.arrayCopyNonAtomic(buf, off, chain, CHAIN_X, FE_LEN);
+    Util.arrayCopyNonAtomic(buf, off, chain, CHAIN_ACC, FE_LEN);
+
+    for (short i = 1; i < 5; i++) {
+      mul(chain, CHAIN_ACC, chain, CHAIN_ACC);
+      mul(chain, CHAIN_ACC, chain, CHAIN_X);
+    }
+
+    keep(CHAIN_P5);
+    shift((short)5, CHAIN_P5);
+    keep(CHAIN_P10);
+    shift((short)10, CHAIN_P10);
+    keep(CHAIN_P20);
+    shift((short)20, CHAIN_P20);
+    keep(CHAIN_P40);
+    shift((short)10, CHAIN_P10);
+    keep(CHAIN_P50);
+    shift((short)50, CHAIN_P50);
+    keep(CHAIN_P100);
+    shift((short)100, CHAIN_P100);
+    keep(CHAIN_P200);
+    shift((short)50, CHAIN_P50);
+  }
+
+  /**
+   * buf = a square root of buf, in place, or false when buf is not a square. The exponent is
+   *
+   *   (p + 3) / 8 = 2^252 - 2 = 2 * (2^251 - 1)
+   *
+   * the inversion's chain run one power further and squared, and one multiply by sqrt(-1) covers the
+   * other coset because p is 5 mod 8. Decoding a point costs this plus an inversion, which is what a
+   * point is: 32 bytes that name an x without telling it.
+   */
+  boolean sqrt(byte[] buf, short off) {
+    chainTo250(buf, off);
+
+    mul(chain, CHAIN_ACC, chain, CHAIN_ACC);
+    mul(chain, CHAIN_ACC, chain, CHAIN_X);
+    mul(chain, CHAIN_ACC, chain, CHAIN_ACC);
+
+    product(chain, CHAIN_T1, chain, CHAIN_ACC, chain, CHAIN_ACC);
+
+    if (Util.arrayCompare(chain, CHAIN_T1, buf, off, FE_LEN) != 0) {
+      mul(chain, CHAIN_ACC, SQRT_M1, (short)0);
+      product(chain, CHAIN_T1, chain, CHAIN_ACC, chain, CHAIN_ACC);
+
+      if (Util.arrayCompare(chain, CHAIN_T1, buf, off, FE_LEN) != 0) {
+        return false;
+      }
+    }
+
+    Util.arrayCopyNonAtomic(chain, CHAIN_ACC, buf, off, FE_LEN);
+
+    return true;
+  }
+
   private void keep(short slot) {
     Util.arrayCopyNonAtomic(chain, CHAIN_ACC, chain, slot, FE_LEN);
   }
@@ -163,6 +211,20 @@ class Field25519 {
    */
   void reduce(byte[] a, short aOff, byte[] modulus, short modulusOff) {
     math.modRed(a, aOff, FE_LEN, modulus, modulusOff, FE_LEN);
+  }
+
+  /** dst = (dst * src) mod modulus, in place, for the moduli that are not the field. */
+  void mulMod(byte[] dst, short dstOff, byte[] src, short srcOff, byte[] modulus, short modulusOff) {
+    operands(dst, dstOff, src, srcOff);
+    math.modMul(op1, (short)0, FE_LEN, op2, (short)0, FE_LEN, modulus, modulusOff, FE_LEN);
+    Util.arrayCopyNonAtomic(op1, (short)0, dst, dstOff, FE_LEN);
+  }
+
+  /** dst = (dst + src) mod modulus, in place. */
+  void addMod(byte[] dst, short dstOff, byte[] src, short srcOff, byte[] modulus, short modulusOff) {
+    operands(dst, dstOff, src, srcOff);
+    math.modAdd(op1, (short)0, FE_LEN, op2, (short)0, FE_LEN, modulus, modulusOff, FE_LEN);
+    Util.arrayCopyNonAtomic(op1, (short)0, dst, dstOff, FE_LEN);
   }
 
   boolean isZero(byte[] buf, short off) {

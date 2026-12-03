@@ -264,6 +264,113 @@ design: it is what lets the probe check the card's answer against `semaphore.py`
 reduced into `F_r` as circomlib reduces its hash inputs — not mod `l`, which is four bits smaller and
 differs for any message above about 2^251; the probe signs a 253-bit message for exactly that reason.
 
+## Verifying the hash on card
+
+The circuit signs nothing: `joinsplit.circom` takes `merkleRoot`, `boundParamsHash`,
+`nullifiers[nInputs]` and `commitmentsOut[nOutputs]` as public signals, hashes them with
+`Poseidon(nInputs + nOutputs + 2)` and verifies an EdDSA-Poseidon signature over the result. The obvious
+card-side improvement is to be handed the public inputs instead of the hash, recompute it, and thereby
+refuse a host that described the transaction wrongly. It does not work, and it is worth writing down why
+because it looks like a defence.
+
+The host that would lie about the hash is the same host that chooses the public inputs. A card handed
+`merkleRoot`, `boundParamsHash`, nullifiers and commitments re-hashes exactly what the liar assembled, and
+signs it with a straight face. Recomputation cannot detect a wrong transaction because "wrong" is what the
+user meant, and the user's intent is not in any of those fields. What it detects is a wallet whose hash
+construction disagrees with its own inputs — a real class of bug, and a version-skew guard between engine
+and circuit — which is a correctness check that the probe does better by comparing against the RAILGUN
+fork's own signer rather than against the card.
+
+What enforces a RAILGUN transaction is the circuit and the chain: a nullifier that has been seen before is
+rejected, a note that is not under the published root does not satisfy the proof, and a spend whose note
+keys do not derive from the spending key's `pkD` does not verify. A dishonest host cannot cheat that. It
+can only cheat the user, and only by getting the user to approve something — which is the same exposure
+every RAILGUN client has with its own UI, and no amount of card arithmetic closes it, because the card has
+no screen and whatever it could display arrives over the interface it is being asked to trust.
+
+So the card's contribution is the two things only it can decide: the spending key never leaves, and the
+signature needs a verified PIN on an authenticated secure channel, which fixes *who may ask*. Within that,
+the one arithmetic rule that actually protects the key is about the **challenge**, not the message hash:
+`S` must never be answered for a `c` the host supplies, because `S₁ − S₂ = (c₁ − c₂)·s` and Semaphore's
+nonce is a function of the message, so two answers about one message hand out the scalar. That rule is
+what the 7.7 s of on-card Poseidon buys, and it stays.
+
+## The viewing path
+
+A RAILGUN note is addressed with ed25519, not Baby Jubjub, and the viewing key is the one thing in the
+scheme that is meant to be shareable. `keys-utils.ts` in the engine is short enough to read whole, and
+three of its functions are the arithmetic a card holding a viewing key would have to do:
+
+```
+getNoteBlindingKeys    Point.fromHex(pk).multiply(b)              b = SHA-512(sharedRandom ^ senderRandom) mod n
+unblindNoteKey         multiply by utils.invert(b, CURVE.n)
+getSharedSymmetricKey  multiply by the private scalar, then SHA-256 the point
+                       the private scalar = SHA-512(key)[0..31] clamped little-endian, mod n
+```
+
+The multiplication is an Edwards one in all three: `Point.fromHex(...).multiply(...)` on the JS path,
+and the WASM path (`@railgun-community/curve25519-scalarmult-wasm`) refuses an input with an "invalid y
+coordinate", which is an ed25519 decompression error. It is worth being explicit, because the private
+scalar is derived with exactly the clamp `X25519.setPrivate` applies and the same SHA-512 `Ed25519.sign`
+applies, and from there it is tempting to conclude the ladder is the operation. It is not: the ladder
+multiplies a Montgomery u and returns one, with the sign of x thrown away, and this path needs the sign
+kept — it takes 32 bytes naming an Edwards point and returns 32 bytes naming another. `CURVE.n` and
+`CURVE.l` in noble are the same number, so there is one scalar modulus, `n`.
+
+What that needed, which the card did not have:
+
+- **Decoding a point.** `x² = (y² − 1)/(dy² + 1)`, then a square root, then the parity the sign bit
+  selects between. The root is `a^((p+3)/8)` with one correction multiply by `sqrt(−1)` — the exponent is
+  `2(2^251 − 1)`, so it rides the chain the inversions already walk (`Field25519.sqrt`).
+- **Multiplying a point that is not the generator.** Not new arithmetic: `CurveMath.pointMultiply` takes
+  the point as an argument — that is how X25519 multiplies peers — and the isogeny carries the scalar
+  across, `[k]φ(P) = φ([k]P)`, so `Weierstrass25519.decode` plus `multiplyDecoded` is the platform
+  multiply with an ed25519 encoding on each side. Point addition, which neither function needs, is still
+  not implemented anywhere.
+- **Inverting mod `n`.** Fermat, `a^(n−2)`, walked as 252 squarings and 72 multiplications. It is worth
+  recording which alternative lost: binary extended Euclid does no modular multiplication at all —
+  compares, shifts and subtracts on 32 bytes — which looks like the cheap option on a card with a
+  hardware reducer, and measured **16.4 s** against the **579 ms** the exponentiation takes. The reducer
+  does a whole 256-bit product in one call; the loop does four arrays' worth of bytes per round for
+  seven hundred rounds. `n − 2` has 73 ones in 253 bits, roughly half what a number that size has by
+  accident, which is presumably why inverting this order this way is affordable at all.
+
+Measured on the JCOP4 (JCOP4), against the engine's own functions rather than against a reimplementation:
+
+| | median | what happens in it |
+| --- | --- | --- |
+| decode a point | **1.82 s** | three inversions and a square root |
+| invert mod `n` | **579 ms** | 324 modular multiplications |
+| `[b]P`, encode again | **2.29 s** | the decode above, then the platform multiply and the map back for 470 ms |
+| `unblindNoteKey` | **2.88 s** | decode, SHA-512, the inversion, multiply, encode |
+| `getSharedSymmetricKey` | **2.30 s** | SHA-512, clamp, decode, multiply, SHA-256 |
+
+`probe_viewing.py` — **55/55**, and the ed25519 probe still passes 75/75, which matters because the
+inversion chain and the map back were rewritten under it. Its vectors come from the engine itself
+(`ref/railgun_view.cjs`, frozen in `ref/vectors_viewing.json`), so a change in RAILGUN's derivation fails
+here instead of producing a card that agrees with itself. The refusals are part of the contract: a y with
+no x on the curve is `6596`, the identity — which the map has no image for — is `6595`, the identity
+asking for the odd root is `6596`, a scalar that is a multiple of the order is `6594`, zero and the order
+itself are `6597` for the inversion. A decode that invented a point for bytes that name none would put a
+wrong key into AES-GCM downstream, where the only symptom is a note that never decrypts.
+
+So a card can hold a RAILGUN viewing key and do the arithmetic of one note. What it cannot be is the
+scanner: 2.3 s per candidate note is 38 minutes per thousand, and scanning is what a viewing key is for —
+the host has the encrypted history and the card has 32 bytes. The shape that fits is the one `SIGN_MSG`
+established for spending: the host proposes a note, the card turns it into a shared key, and the AES-GCM
+open either succeeds on the host or does not. Nothing about the transaction becomes visible to the card in
+the process, which is consistent with the section above: the card decides *whether to compute*, not what
+is true.
+
+All of it lives in the probe rather than in `im.status.keycard.math`. The two builds of that package emit
+a byte-identical `.exp`, which is what lets one applet binary link on either card, and a new public method
+breaks that until the other build — and the soft package — has the same signature. The three primitives
+are one `Ed25519.decode`/`Ed25519.multiply`/`Math25519.invertModN` and are worth promoting when something
+ships that uses them. On the JCOP45 card the multiply in the middle is the a point engine-backed wrapper, which
+cost 56 ms against this card's 153 ms for Baby Jubjub, so what would be left there is the two
+exponentiations — the viewing path itself has not been re-run on that card, which is not in the reader.
+What this cost in the applet's budget is 272 bytes of deselect clearing transient, leaving 1072 free.
+
 ## What a wallet would still need
 
 - **A place for the key that is more than an array.** `FA SIGN_MSG` takes the message alone: the card
@@ -274,10 +381,11 @@ differs for any message above about 2^251; the probe signs a 253-bit message for
   HMAC-SHA512 ratchet off the BIP39 seed rather than over the interface.
 - **The Merkle root.** A signature over notes is only useful with an inclusion proof, and RAILGUN's tree
   is 16 deep, so checking that the notes a signature spends are really under the root the host claims is
-  16 t=3 hashes: **33.8 s measured** for the 16 hashes in one command, for one input note. The tree walk
-  around them is a few hundred bytes of code and a comparison per level. That is possible rather than
-  cheap, and the card would still take the root itself on trust unless the user can see it — which is
-  what the host asserts today, and what every Semaphore and RAILGUN client accepts from a relay.
+  16 t=3 hashes: **33.8 s measured** for the 16 hashes in one command, for one input note, plus a few
+  hundred bytes of tree walk. It is possible and it is not worth it, for the reason given under
+  [verifying the hash on card](#verifying-the-hash-on-card): the host supplies the path and the root too,
+  so the card would be re-deriving an answer it cannot compare with anything. The circuit checks
+  inclusion against the published root and the chain rejects the proof if it does not hold.
 - **A place to keep the identity.** A Semaphore identity is not a BIP32 key and does not derive, though
   RAILGUN's does: `m/44'/1984'/0'/0'/i'` off the BIP39 seed, through HMAC-SHA512, which the card has. The
   `prv` that ratchet produces is what BLAKE then turns into `s`, so the whole chain fits on the card.
@@ -296,12 +404,12 @@ BLAKE-512 problem; `prune(blake512(prv))` and the nonce still are. The card prod
 fork produces, and its verifier accepts the card's signatures (`probe_railgun.py`), including over a
 message built as a transaction's is; t=3 is on the card beside t=6 (`probe_t3.py`).
 
-1. Present the card as the engine's `ExternalSignerConnector`: `sign(expectedHash, publicInputs)`
-   returning `{R8: [x, y], S}`. The public inputs are what would let the card recompute the message hash
-   and refuse a host that described the transaction wrongly, for the price of a second hash.
-2. The viewing half is Ed25519, with notes sealed in AES-256-GCM under a shared key and blinding that
-   multiplies arbitrary points and inverts scalars mod `n`. RFC 8032 and X25519, which is what the other
-   probe covers, are not an arbitrary-point multiplication.
+1. Rejected: recomputing the transaction's message hash on the card, so that it could refuse a host that
+   described the transaction wrongly. See [verifying the hash on card](#verifying-the-hash-on-card).
+2. Done, in the probe: the viewing half is Ed25519, with notes sealed in AES-256-GCM under a shared key,
+   and blinding that multiplies arbitrary points and inverts scalars mod `n`. What that needed beyond RFC
+   8032 and X25519 is in [the viewing path](#the-viewing-path), measured against the engine itself.
+   Promoting it into the math package is the open half, and AES-GCM is already in `KeycardApplet`.
 3. The multiply on the build of the math package for platforms with no native curve multiplication — item 5 of
    [ed25519](ed25519.md#next).
 

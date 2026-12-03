@@ -40,6 +40,11 @@ public class EdPocApplet extends Applet {
   static final byte INS_ED_SHIM_SIGN = (byte)0xDC;
   static final byte INS_ED_SHIM_VERIFY = (byte)0xDE;
   static final byte INS_X25519 = (byte)0xE0;
+  static final byte INS_ED_DECODE = (byte)0xE2;
+  static final byte INS_SCALAR_INVERT = (byte)0xE4;
+  static final byte INS_ED_MULT_POINT = (byte)0xE6;
+  static final byte INS_NOTE_KEY = (byte)0xE8;
+  static final byte INS_SHARED_KEY = (byte)0xEA;
   static final byte INS_MEM = (byte)0xF8;
 
   /** Hand the 32 bytes to setS() unchanged. */
@@ -58,8 +63,24 @@ public class EdPocApplet extends Applet {
   private static final short CKD_IN_OFF = 64;
   private static final short SIG_LEN = 64;
   private static final short SIG_OUT_OFF = 128;
-  private static final short SCRATCH_SIZE = 192;
   private static final short HMAC_BLOCK_SIZE = 128;
+  /* Scratch for the viewing path: one value, a digest and its halves, and room to throw coordinates
+   * away. The scalars the engine produces are big-endian, the engine here is not, so one of these is
+   * always a reversed copy of another. */
+  private static final short SCRATCH_SIZE = 224;
+  private static final short VIEW_A_OFF = 0;
+  private static final short VIEW_DIGEST_OFF = 32;
+  private static final short VIEW_B_OFF = 96;
+  private static final short VIEW_POINT_OFF = 128;
+  private static final short VIEW_SCALAR_LE_OFF = 192;
+
+  /** 2^256 mod n, for the high half of a SHA-512 reduced modulo the group order. */
+  private static final byte[] TWO_256_MOD_N = {
+    (byte)0x0f, (byte)0xff, (byte)0xff, (byte)0xff, (byte)0xff, (byte)0xff, (byte)0xff, (byte)0xff,
+    (byte)0xff, (byte)0xff, (byte)0xff, (byte)0xff, (byte)0xff, (byte)0xff, (byte)0xff, (byte)0xfe,
+    (byte)0xc6, (byte)0xef, (byte)0x5b, (byte)0xf4, (byte)0x73, (byte)0x7d, (byte)0xcf, (byte)0x70,
+    (byte)0xd6, (byte)0xec, (byte)0x31, (byte)0x74, (byte)0x8d, (byte)0x98, (byte)0x95, (byte)0x1d
+  };
 
   private static final short FE_LEN = Edwards25519.FE_LEN;
   private static final short SW_PUBKEY_LEN = (short)0x6581;
@@ -158,11 +179,14 @@ public class EdPocApplet extends Applet {
   private KeyAgreement wAgreement;
 
   private MessageDigest sha512;
+  private MessageDigest sha256;
   private Signature hmac512;
   private HMACKey hmacKey;
   private byte[] hmacBlock;
   private Edwards25519 edwards;
   private Weierstrass25519 w255;
+  private InvertMod invertMod;
+  private Field25519 field;
 
   private byte[] masterSecret;
   private byte[] masterChainCode;
@@ -187,7 +211,10 @@ public class EdPocApplet extends Applet {
     path = JCSystem.makeTransientByteArray((short)(1 + MAX_PATH_ELEMS * 4), JCSystem.CLEAR_ON_DESELECT);
 
     sha512 = MessageDigest.getInstance(MessageDigest.ALG_SHA_512, false);
+    sha256 = MessageDigest.getInstance(MessageDigest.ALG_SHA_256, false);
     Field25519 field = new Field25519();
+    this.field = field;
+    invertMod = new InvertMod(field);
     edwards = new Edwards25519(field);
 
     try {
@@ -279,6 +306,21 @@ public class EdPocApplet extends Applet {
         break;
       case INS_W255_MULT:
         w255Mult(apdu);
+        break;
+      case INS_ED_DECODE:
+        edDecode(apdu);
+        break;
+      case INS_SCALAR_INVERT:
+        scalarInvert(apdu);
+        break;
+      case INS_ED_MULT_POINT:
+        edMultPoint(apdu);
+        break;
+      case INS_NOTE_KEY:
+        noteKey(apdu);
+        break;
+      case INS_SHARED_KEY:
+        sharedKey(apdu);
         break;
       case INS_MEM:
         memory(apdu);
@@ -578,6 +620,133 @@ public class EdPocApplet extends Applet {
 
     w255.publicKey(buf, ISO7816.OFFSET_CDATA, buf, (short)0);
     apdu.setOutgoingAndSend((short)0, Edwards25519.FE_LEN);
+  }
+
+  /**
+   * An ed25519 encoding to its coordinates, on its own because the square root is the part with two
+   * answers: a decode that finds x and gets the sign wrong multiplies to a wrong point just as
+   * confidently, and it is cheaper to see here than through a multiplication.
+   */
+  private void edDecode(APDU apdu) {
+    byte[] buf = apdu.getBuffer();
+
+    if (w255 == null) {
+      ISOException.throwIt(ISO7816.SW_FUNC_NOT_SUPPORTED);
+    }
+
+    if (incomingLength(buf) != FE_LEN) {
+      ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+    }
+
+    w255.decode(buf, ISO7816.OFFSET_CDATA, buf, (short)0);
+    apdu.setOutgoingAndSend((short)0, (short)(FE_LEN * 2));
+  }
+
+  /** a^-1 mod n, the operation RAILGUN does to a blinding scalar before it touches a point. */
+  private void scalarInvert(APDU apdu) {
+    byte[] buf = apdu.getBuffer();
+
+    if (incomingLength(buf) != FE_LEN) {
+      ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+    }
+
+    invertMod.invert(buf, (short)0, buf, ISO7816.OFFSET_CDATA, W_ORDER_N, (short)0);
+    apdu.setOutgoingAndSend((short)0, FE_LEN);
+  }
+
+  /**
+   * A point the interface named, times a scalar: the blinding itself, without the RAILGUN scalar
+   * derivation around it. Point then scalar, the scalar big-endian as the engine's own come out.
+   */
+  private void edMultPoint(APDU apdu) {
+    byte[] buf = apdu.getBuffer();
+
+    if (w255 == null) {
+      ISOException.throwIt(ISO7816.SW_FUNC_NOT_SUPPORTED);
+    }
+
+    if (incomingLength(buf) != (short)(FE_LEN * 2)) {
+      ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+    }
+
+    w255.decode(buf, ISO7816.OFFSET_CDATA, scratch, VIEW_POINT_OFF);
+    Field25519.reverseInto(buf, (short)(ISO7816.OFFSET_CDATA + FE_LEN), scratch, VIEW_A_OFF);
+    w255.multiplyDecoded(scratch, VIEW_A_OFF, buf, (short)0);
+    apdu.setOutgoingAndSend((short)0, FE_LEN);
+  }
+
+  /**
+   * unblindNoteKey: the point multiplied by the inverse of the blinding scalar, which is the SHA-512
+   * of the two randoms XORed, reduced mod n. Point, shared random, sender random.
+   */
+  private void noteKey(APDU apdu) {
+    byte[] buf = apdu.getBuffer();
+
+    if (w255 == null) {
+      ISOException.throwIt(ISO7816.SW_FUNC_NOT_SUPPORTED);
+    }
+
+    if (incomingLength(buf) != (short)(FE_LEN * 3)) {
+      ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+    }
+
+    short shared = (short)(ISO7816.OFFSET_CDATA + FE_LEN);
+    short sender = (short)(shared + FE_LEN);
+
+    w255.decode(buf, ISO7816.OFFSET_CDATA, scratch, VIEW_POINT_OFF);
+
+    for (short i = 0; i < FE_LEN; i++) {
+      scratch[(short)(VIEW_A_OFF + i)] = (byte)(buf[(short)(shared + i)] ^ buf[(short)(sender + i)]);
+    }
+
+    sha512.doFinal(scratch, VIEW_A_OFF, FE_LEN, scratch, VIEW_DIGEST_OFF);
+    digestModN(VIEW_DIGEST_OFF);
+    invertMod.invert(scratch, VIEW_B_OFF, scratch, VIEW_DIGEST_OFF, W_ORDER_N, (short)0);
+    Field25519.reverseInto(scratch, VIEW_B_OFF, scratch, VIEW_A_OFF);
+    w255.multiplyDecoded(scratch, VIEW_A_OFF, buf, (short)0);
+    apdu.setOutgoingAndSend((short)0, FE_LEN);
+  }
+
+  /**
+   * getSharedSymmetricKey: the private viewing key turned into a scalar the way the engine does it --
+   * SHA-512, first half, clamped little-endian, mod n -- times the other party's blinded key, and
+   * SHA-256 of the point that comes out. Private key then blinded point.
+   */
+  private void sharedKey(APDU apdu) {
+    byte[] buf = apdu.getBuffer();
+
+    if (w255 == null) {
+      ISOException.throwIt(ISO7816.SW_FUNC_NOT_SUPPORTED);
+    }
+
+    if (incomingLength(buf) != (short)(FE_LEN * 2)) {
+      ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+    }
+
+    sha512.doFinal(buf, ISO7816.OFFSET_CDATA, FE_LEN, scratch, VIEW_DIGEST_OFF);
+    scratch[VIEW_DIGEST_OFF] &= (byte)0xf8;
+    scratch[(short)(VIEW_DIGEST_OFF + 31)] &= (byte)0x7f;
+    scratch[(short)(VIEW_DIGEST_OFF + 31)] |= (byte)0x40;
+    Field25519.reverseInto(scratch, VIEW_DIGEST_OFF, scratch, VIEW_A_OFF);
+    field.reduce(scratch, VIEW_A_OFF, W_ORDER_N, (short)0);
+    Field25519.reverseInto(scratch, VIEW_A_OFF, scratch, VIEW_SCALAR_LE_OFF);
+
+    w255.decode(buf, (short)(ISO7816.OFFSET_CDATA + FE_LEN), scratch, VIEW_POINT_OFF);
+    w255.multiplyDecoded(scratch, VIEW_SCALAR_LE_OFF, scratch, VIEW_B_OFF);
+    sha256.doFinal(scratch, VIEW_B_OFF, FE_LEN, buf, (short)0);
+    apdu.setOutgoingAndSend((short)0, FE_LEN);
+  }
+
+  /**
+   * digest[off..off+63] read as one big-endian integer, reduced mod n and left in its first half. The
+   * platform reduces 32 bytes at a time, so the halves come separately and 2^256 mod n joins them --
+   * the same arithmetic RFC 8032's nonce goes through, and the reason seedToScalar is not a clamp.
+   */
+  private void digestModN(short off) {
+    field.reduce(scratch, off, W_ORDER_N, (short)0);
+    field.mulMod(scratch, off, TWO_256_MOD_N, (short)0, W_ORDER_N, (short)0);
+    field.reduce(scratch, (short)(off + FE_LEN), W_ORDER_N, (short)0);
+    field.addMod(scratch, off, scratch, (short)(off + FE_LEN), W_ORDER_N, (short)0);
   }
 
   /** The current path's public key, through the point multiplication. */

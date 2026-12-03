@@ -19,3 +19,7 @@ __pycache__/
 # What is checked against is kept: poseidon_constants.json and the vectors circomlibjs wrote.
 poc/babyjubjub/ref/node/
 poc/babyjubjub/ref/*.tgz
+
+# The RAILGUN engine for the viewing-path oracle: the npm tree is not tracked, the vectors the engine
+# produced are.
+poc/ed25519/ref/node_modules/
