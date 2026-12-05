@@ -242,6 +242,8 @@ public class KeycardApplet extends Applet {
     try {
       switch (apduBuffer[ISO7816.OFFSET_INS]) {
         case SecureChannelV2.INS_OPEN_SECURE_CHANNEL:
+          // A new channel starts a new session, as SELECT does.
+          resetPINs();
           secureChannel.openSecureChannel(apdu);
           break;
         case SecureChannelV2.INS_SECURED_APDU:
@@ -407,6 +409,14 @@ public class KeycardApplet extends Applet {
     return secureChannel.isOpen() && (apdu.getCurrentState() != APDU.STATE_FULL_OUTGOING);
   }
 
+  private void resetPINs() {
+    if (pin != null) {
+      altPIN.reset();
+      mainPIN.reset();
+      puk.reset();
+    }
+  }
+
   /**
    * Invoked on applet (re-)selection. Resets PIN/PUK verification state and secure channel.
    * Responds with application info including UID, version, key UID, capabilities and certificate.
@@ -417,9 +427,7 @@ public class KeycardApplet extends Applet {
     byte appStatus = 0;
 
     if (pin != null) {
-      altPIN.reset();
-      mainPIN.reset();
-      puk.reset();
+      resetPINs();
       appStatus = (byte) (APP_STATUS_INITIALIZED | pin.getTriesRemaining());
 
       if (masterSsk.isInitialized()) {
