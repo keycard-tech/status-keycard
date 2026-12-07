@@ -4,7 +4,8 @@
 # im.status.keycard.math package. Kept separate from the Gradle build because the
 # fidesmo plugin supports exactly one cap block per project, so a second CAP cannot share it.
 #
-# Requires JAVA_HOME pointing at JDK 11 and sdks/ initialised. The JDK 11 javac is used with
+# Requires JAVA_HOME pointing at JDK 11 and the JavaCard SDK, JC_SDK over the sdks/ submodule if that is
+# not where it lives. The JDK 11 javac is used with
 # -source/-target 1.6, which is what the Gradle build does too.
 #
 # The SDK is the 3.1 kit rather than the 3.0.4 one the Gradle build uses, so that the one export

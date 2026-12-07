@@ -7,7 +7,7 @@ import im.status.keycard.math.Ed25519;
 import im.status.keycard.math.X25519;
 
 /**
- * Standalone probe for ed25519 and Curve25519 on JCOP45, built on
+ * Standalone probe for ed25519 and Curve25519 on a JavaCard, built on
  * {@code im.status.keycard.math} and on nothing else: no third-party crypto package is imported, and
  * the card's own module is reached only through that one.
  *
@@ -478,7 +478,7 @@ public class EdPocApplet extends Applet {
   /**
    * The ed25519 public key as a plain point multiplication, on the short Weierstrass curve that is
    * isomorphic to the Edwards curve, with the domain parameters set by hand and the multiplication
-   * done by the ECDH primitive applied to the generator. Standard API only: no the vendor extension and no
+   * done by the ECDH primitive applied to the generator. Standard API only: no vendor extension and no
    * point arithmetic of our own, so the whole derivation would be a set of parameters and one call.
    *
    * Data: 32 byte scalar, big-endian. P1 0 asks for both coordinates, P1 1 for the x coordinate

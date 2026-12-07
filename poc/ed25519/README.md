@@ -12,7 +12,7 @@ derives the path public key three ways, which is the point of the thing:
 curve birational to ed25519, with the map back to Edwards computed on card. 575 ms, the answer to
 build.
 - `Edwards25519` — double-and-add of the base point with nothing but
-`im.status.keycard.math.BigNumberMath`. 11.4 s on the JCOP engine, and the fallback for a card whose
+`im.status.keycard.math.BigNumberMath`. 11.4 s on a card engine, and the fallback for a card whose
 math package is the software one — though on this card that fallback is nominal: about 13 minutes, and
 its final inversion is a single 21 s command, past what a reader waits for (see the block wait below).
 - the X25519 ladder, through `im.status.keycard.math.X25519`. ~370 ms for a path key, but it throws
@@ -41,30 +41,31 @@ it is stuck and quits instead of hanging; 0 turns it off), `PROBE_MATH=jcop|soft
 Needs pyscard and `cryptography` (50.x used). `deploy.sh` passes the GP key on the command line, so
 use a throwaway value on a shared machine.
 
-The point multiplication needs a **JCOP** build of `im.status.keycard.math`, which is where `CurveMath`
-has something to delegate to — a curve engine on the `jcop45` target, a point-returning key agreement on
-the `jcop4` one. The software build shares the AID, the API and the export
+The point multiplication needs a **card** build of `im.status.keycard.math`, which is where `CurveMath`
+has something to delegate to — a point engine on a JCOP45, a point-returning key agreement on a JCOP4. The
+software build shares the AID, the API and the export
 file, runs modular arithmetic on an RSA engine, and answers `SW_FUNC_NOT_SUPPORTED` for the point
 multiplication — which is what makes the applet fall back instead of failing to install, and that
 path is tested: `INFO` reports the capability as absent, `B8` still derives, `BA` and `DA` answer
 `6A81`.
 
-On a JCOP 4 card, whose build is the JCOP4 one, `INFO` reports both an ed25519 and an X25519 anyway,
-because both have a route through the point multiplication rather than through a module: 1.1 s for a
-signature and 1.1 s for a shared secret, against the module's 614 ms and 61 ms. Verification is the one
+On the JCOP4, which has neither module, `INFO` reports both an ed25519 and an X25519 anyway, because both
+have a route through the point multiplication rather than through a module: 1.1 s for a signature and
+1.1 s for a shared secret, against the JCOP45 module's 614 ms and 61 ms. Verification is the one
 thing that route does not have, because it multiplies a point the caller supplies — which is where the
 platform's behaviour on points outside the subgroup bites — so `DE` answers `6A81` there and the probe
 reports it as absent rather than failed.
 
-    cd the math package repository && ./gradlew build -Pim.status.keycard.target=jcop45   # curve engine
-    cd the math package repository && ./gradlew build -Pim.status.keycard.target=jcop4    # key agreement
-    cd ../../keycard-math-soft && ./gradlew build                                     # software
+Build `im.status.keycard.math` in its own repository -- it is not part of this one -- for the card in the
+reader: the JCOP45 variant, whose `CurveMath` reaches a point engine, the JCOP4 variant, whose gets the
+multiplication out of a key agreement, or the software variant, whose refuses it. Then, from wherever that
+build wrote its output:
 
     gp --delete A000000804000901; gp --delete A0000008040009   # this package imports math
     gp --delete A0000008040002                                 # Keycard's applets must go first
-    gp --load the math package repository/build/javacard/im/status/keycard/math/javacard/math.cap
+    gp --load <build>/javacard/im/status/keycard/math/javacard/math.cap
 
-Load `math.cap`, not `a-hand-named-copy.cap` or `math_soft_v1.0.cap` sitting next to it. Those names are
+Load `math.cap`, not the hand-named copies of it that may be sitting next to it. Those names are
 hand-made copies from an earlier round that no build regenerates, so they go stale silently — loading
 one costs a `6A80` on the dependent package and a slow afternoon finding out why.
 
@@ -85,12 +86,13 @@ one costs a `6A80` on the dependent package and a slow afternoon finding out why
   said for the vectors `probe_viewing.py` sends. `cd ref && npm install && node railgun_view.cjs
   vectors 8 > vectors_viewing.json`.
 - `build/` generated, ignored. Everything the build produces is under it.
-- `../../keycard-math/` — the `.jar`, `.cap` and `.exp` committed in this repository are the **software**
-  build, so a clone compiles against something with nothing vendor about it. The measurements in
-  `docs/ed25519.md` were taken with the other build loaded, as below.
-- `build.sh` needs `sdks/jc310b43_kit` with `-target 3.0.5`. `-exportpath` wants the export file
-  reachable as a file under a directory, and `keycard-math/` keeps its `.exp` loose in the tree
-  already, so that directory goes on the export path as is.
+- `../../keycard-math/`, which is `keycard-math/` at the repository root — the `.jar`, `.cap` and `.exp`
+  committed there are the **software** build, so a clone compiles against something with nothing vendor
+  about it. The measurements in `docs/ed25519.md` were taken with a card build loaded, as below.
+- `build.sh` needs the JavaCard SDK at `sdks/jc310b43_kit` -- the upstream submodule, or wherever `JC_SDK`
+  points -- and `JAVA_HOME` at a JDK 11; `-target 3.0.5` keeps the CAP loadable on these cards.
+  `-exportpath` wants the export file reachable as a file under a directory, and `keycard-math/` keeps its
+  `.exp` loose in the tree already, so that directory goes on the export path as is.
 - `deploy.sh` uses `gp --create` for an already loaded package. `gp --install` fails on this card
   with `6985 Conditions of use not satisfied`.
 
@@ -129,7 +131,7 @@ why the batch exists. Its `reduce` is the one operation whose second operand is 
 an operand, which puts a modulus at a non-zero offset: that is how the software reducer's habit of
 reading its modulus from byte 0 whatever offset it was handed got caught, and the check is in
 `probe.py` for both builds of the math package. `D4` exists because one whole Edwards multiplication is
-11 s on the JCOP engine: the accumulator stays on the card between commands, so the loop can be
+11 s on a card engine: the accumulator stays on the card between commands, so the loop can be
 advanced in pieces no longer than a reader will wait for — though the inversion at the end is one
 command regardless, so this only helps a card whose arithmetic is fast enough to fit it. Both the
 `D2`/`D4` scalars and the ones `probe.py` picks have bit 254 set, which the loop needs: that bit is the

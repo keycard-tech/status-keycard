@@ -5,7 +5,7 @@ The card times nothing: the loop runs in the applet and the APDU is timed here, 
 available across the interface. Give it an iteration count (default 32 000) and it prints nanoseconds per
 operation for each shape `Bench.java` implements.
 
-Measured answers, at a Status Keycard on a Status Keycard: arithmetic on locals is free, int and short
+Measured answers, on a Status Keycard: arithmetic on locals is free, int and short
 both under the timer's resolution; one array access is about 60 microseconds; four shorts beat eight bytes
 by about two to one; a word worked on in the frame beats the same work done in an array by about three;
 and `Util.arrayCopyNonAtomic` beats a byte-at-a-time copy by seven. Everything costs what it costs in array

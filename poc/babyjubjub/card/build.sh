@@ -5,7 +5,8 @@
 # holds one package and the point of this one is that it gets its own memory: the ed25519 applet has
 # 247 bytes of transient heap left, which is not enough for the Poseidon table.
 #
-# Requires JAVA_HOME pointing at JDK 11 and sdks/ initialised.
+# Requires JAVA_HOME pointing at JDK 11 and the JavaCard SDK, JC_SDK over the sdks/ submodule if that
+# is not where it lives.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

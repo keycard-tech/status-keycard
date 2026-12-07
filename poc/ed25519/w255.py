@@ -4,7 +4,7 @@ ed25519 (-x^2 + y^2 = 1 + d x^2 y^2) is birational to the Montgomery curve
 v^2 = u^3 + 486662 u^2 + u and therefore to a short Weierstrass curve over the same field. A generic
 EC engine that takes its curve from caller-supplied domain parameters can thus compute ed25519 public
 keys: multiply the image of the ed25519 base point by the scalar, then map the result back. Measured
-on a JCOP 4 card at 5.5 ms per multiplication, exact including the sign of x, which the u-only
+on a card with a point engine at 5.5 ms per multiplication, exact including the sign of x, which the u-only
 X25519 ladder cannot give.
 
 The maps, with A = 486662 and everything mod p:
@@ -261,11 +261,12 @@ def java_constants():
                               '  static final byte COFACTOR = %d;' % cofactor])
 
 
-PARAMS_JAVA = os.environ.get('MATH_PARAMS') or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), '..', '..', '..',
-    'the math package repository/src/jcop4/java/im/status/keycard/math/Math25519.java')
+# The blob below is the source of these numbers. Set MATH_PARAMS to the Math25519.java of some build of
+# im.status.keycard.math and the check compares that file against them instead; unset, the comparison is
+# skipped, which is why nothing here reaches outside this repository.
+PARAMS_JAVA = os.environ.get('MATH_PARAMS')
 
-# What the JCOP4 X25519 embeds, and where. The first five fields are the parameters CurveMath reads,
+# What the math package embeds, and where. The first five fields are the parameters CurveMath reads,
 # in its order; the rest are this class's own. The base point is the u = 9 generator, which is the same
 # point as the ed25519 generator seen from the Weierstrass curve.
 def _sw_arith():
@@ -340,7 +341,7 @@ PARAMS_BLOB_LEN = 353
 
 
 def java_params():
-    """The constant blob of the JCOP4 math package, so its numbers come from here not from a copy."""
+    """The constant blob the math package embeds, so its numbers come from here not from a copy."""
     blob = bytearray(PARAMS_BLOB_LEN)
     for _, value, off, width in PARAMS_LAYOUT:
         blob[off:off + width] = value.to_bytes(width, 'big')
@@ -358,8 +359,8 @@ def java_params():
 
 
 def params_blob():
-    """The constant blob of the JCOP4 math package, read back out of the Java."""
-    if not os.path.exists(PARAMS_JAVA):
+    """The blob read back out of a math package source tree, when MATH_PARAMS points at one."""
+    if not PARAMS_JAVA or not os.path.exists(PARAMS_JAVA):
         return None
     source = open(PARAMS_JAVA).read()
     body = re.search(r'\b(?:protected |private )?static byte\[\] blob\(\) \{.*?return new byte\[\] \{(.*?)\};',
@@ -370,7 +371,7 @@ def params_blob():
 
 
 def params_checks():
-    """The claims the JCOP4 X25519 makes about these numbers."""
+    """The claims the math package makes about these numbers."""
     checks = []
     def legendre(q):
         return pow(q, (p - 1) // 2, p)
@@ -397,7 +398,7 @@ def params_checks():
     ]
     blob = params_blob()
     if blob is not None:
-        checks.append(('the blob in the JCOP4 math package is these numbers',
+        checks.append(('the blob in the math package is these numbers',
                        len(blob) == PARAMS_BLOB_LEN
                        and all(int.from_bytes(blob[off:off + width], 'big') == value
                                for _, value, off, width in PARAMS_LAYOUT)))

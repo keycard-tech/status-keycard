@@ -1,7 +1,7 @@
 # Baby Jubjub and Semaphore on Keycard
 
-Working proof of concept in [`poc/babyjubjub`](../poc/babyjubjub), measured on the same JCOP 4 card as
-[ed25519](ed25519.md). The card performs Semaphore's EdDSA over Baby Jubjub — circomlib's
+Working proof of concept in [`poc/babyjubjub`](../poc/babyjubjub), measured on the same two cards as
+[ed25519](ed25519.md) calls JCOP45 and JCOP4. The card performs Semaphore's EdDSA over Baby Jubjub — circomlib's
 `signPoseidon`, the scheme Semaphore's identity is built on — end to end in **8.8 s in one command**,
 and the signatures verify against a reference that itself verifies circomlib's own signatures. 7.7 s
 of that 8.8 s is a single Poseidon hash over six field elements. A laptop does the same hash in 4 ms.
@@ -106,17 +106,16 @@ signature rather than an impossible one, now that a command can hold a reader fo
 reports the two halves separately, so a host can tell which one a card lacks.
 
 That is API level, not silicon, and both builds have now been measured on their own hardware. The second
-card is a JCOP 4 on SCP02 with 3DES keys, whose build is the JCOP4 one: `the four modular operations` —
-the four modular operations — and nothing else. No `a point engine`, no ed25519 or X25519 module, no
-`Signature.ALG_HMAC_SHA_512`. Every probe here passes on it with the applet CAPs unchanged — 20/20 curve,
-12/12 RAILGUN, 11/11 t=3, 51/51 BLAKE, 36/36 identity — because `CurveMath` built for that target gets
-its multiplication out of a key agreement: the scalar goes into an `ECPrivateKey` carrying the caller's
-explicit parameters, the point is handed over as the peer's public value, and
-`a point-returning key agreement` answers both coordinates rather than the digest of one that a DH
-secret is made of. The platform is asked to agree a key on a curve it has never heard of, which is all
-the JCOP45 build asks of it too.
+card is the JCOP4, on SCP02 with 3DES keys: the four modular operations and nothing else. No point engine,
+no ed25519 or X25519 module, no `Signature.ALG_HMAC_SHA_512`. Every probe here passes on it with the
+applet CAPs unchanged — 20/20 curve, 12/12 RAILGUN, 11/11 t=3, 51/51 BLAKE, 36/36 identity — because
+`CurveMath` built for it gets its multiplication out of a key agreement: the scalar goes into an
+`ECPrivateKey` carrying the caller's explicit parameters, the point is handed over as the peer's public
+value, and the agreement answers both coordinates rather than the digest of one that a DH secret is made
+of. Asking the platform to agree a key on a curve it has never heard of is all the JCOP45 build asks of
+it too.
 
-| | JCOP45 card | JCOP4 card |
+| | JCOP45 | JCOP4 |
 | --- | --- | --- |
 | one multiplication on the Baby Jubjub image | 56 ms | 153 ms |
 | the same plus the map to Edwards coordinates | 565 ms | 660 ms |
@@ -338,7 +337,7 @@ What that needed, which the card did not have:
   seven hundred rounds. `n − 2` has 73 ones in 253 bits, roughly half what a number that size has by
   accident, which is presumably why inverting this order this way is affordable at all.
 
-Measured on the JCOP4 (JCOP4), against the engine's own functions rather than against a reimplementation:
+Measured on the JCOP4, against the engine's own functions rather than against a reimplementation:
 
 | | median | what happens in it |
 | --- | --- | --- |
@@ -369,9 +368,9 @@ All of it lives in the probe rather than in `im.status.keycard.math`. The two bu
 a byte-identical `.exp`, which is what lets one applet binary link on either card, and a new public method
 breaks that until the other build — and the soft package — has the same signature. The three primitives
 are one `Ed25519.decode`/`Ed25519.multiply`/`Math25519.invertModN` and are worth promoting when something
-ships that uses them. On the JCOP45 card the multiply in the middle is the a point engine-backed wrapper, which
-cost 56 ms against this card's 153 ms for Baby Jubjub, so what would be left there is the two
-exponentiations — the viewing path itself has not been re-run on that card, which is not in the reader.
+ships that uses them. On the JCOP45 the multiply in the middle is the point-engine wrapper, which cost
+56 ms against the JCOP4's 153 ms for Baby Jubjub, so what would be left there is the two exponentiations
+— the viewing path itself has not been re-run on the JCOP45, which is not in the reader.
 What this cost in the applet's budget is 272 bytes of deselect clearing transient, leaving 1072 free.
 
 ## What a wallet would still need
@@ -461,9 +460,9 @@ python3 probe_identity.py                                        # the message i
 python3 bench_blake.py 400                                       # what each primitive costs
 ```
 
-The card needs `im.status.keycard.math` built for `jcop45` or for `jcop4`, either of which supplies the
-point multiplication — the first from a curve engine, the second out of a key agreement, as measured
-above. Poseidon at both widths runs on any of the three builds, the software one included.
+The card needs a card build of `im.status.keycard.math`, the JCOP45 one or the JCOP4 one, either of which
+supplies the point multiplication — the first from a point engine, the second out of a key agreement, as
+measured above. Poseidon at both widths runs on any of the three builds, the software one included.
 
 The `ref/` directory holds the reference material this work was checked against: circomlib and
 circomlibjs sources, Semaphore's TypeScript identity code, `vectors.json`, and the RAILGUN packages
