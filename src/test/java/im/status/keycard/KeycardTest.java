@@ -1118,6 +1118,120 @@ public class KeycardTest {
   }
 
   @Test
+  @DisplayName("Derived key reuse")
+  @Capabilities("keyManagement")
+  void derivedKeyReuseTest() throws Exception {
+    KeyPairGenerator g = keypairGenerator();
+    KeyPair keyPair = g.generateKeyPair();
+    KeyPair otherKeyPair = g.generateKeyPair();
+    KeyPair peer = g.generateKeyPair();
+    byte[] chainCode = new byte[32];
+    new Random().nextBytes(chainCode);
+
+    int[] walletPath = { 0x8000002c, 0x8000003c, 0x80000000, 0x00000000, 0x00000000 };
+    int[] eip1581Path = { 0x8000002b, 0x8000003c, 0x8000062d, 0x80000000, 0x00000000 };
+    String nip44Path = "m/44'/1237'/0'/0/0";
+    byte[] eip1581PathData = new KeyPath("m/43'/60'/1581'/0'/0").getData();
+    byte[] signData = "some data to be hashed".getBytes();
+    byte[] masterPublic = ((ECPublicKey) keyPair.getPublic()).getQ().getEncoded(false);
+    byte[] walletPublic = deriveKey(keyPair, chainCode, walletPath).decompress().getPubKey();
+    byte[] wallet1Public = deriveKey(keyPair, chainCode, new int[] { 0x8000002c, 0x8000003c, 0x80000000, 0x00000000, 0x00000001 }).decompress().getPubKey();
+    byte[] nip44Public = deriveKey(keyPair, chainCode, new int[] { 0x8000002c, 0x800004d5, 0x80000000, 0x00000000, 0x00000000 }).decompress().getPubKey();
+    byte[] peerPublic = ((ECPublicKey) peer.getPublic()).getQ().getEncoded(false);
+    ECParameterSpec ecSpec = ECNamedCurveTable.getParameterSpec("secp256k1");
+    byte[] nip44Secret = ecSpec.getCurve().decodePoint(nip44Public).multiply(((ECPrivateKey) peer.getPrivate()).getD()).normalize().getAffineXCoord().getEncoded();
+
+    cmdSet.autoOpenSecureChannel();
+    assertEquals(0x9000, cmdSet.verifyPIN("000000").getSw());
+    assertEquals(0x9000, cmdSet.loadKey(keyPair, false, chainCode).getSw());
+
+    APDUResponse response = cmdSet.signWithPath(sha256(signData), "m/44'/60'/0'/0/0", false);
+    verifySignResp(signData, response, walletPublic);
+    response = cmdSet.signWithPath(sha256(signData), "m/44'/60'/0'/0/0", false);
+    verifySignResp(signData, response, walletPublic);
+
+    // A path that differs only in its last byte must not get the previous key
+    response = cmdSet.signWithPath(sha256(signData), "m/44'/60'/0'/0/1", false);
+    verifySignResp(signData, response, wallet1Public);
+
+    // The master path is a prefix of every path
+    response = cmdSet.signWithPath(sha256(signData), "m", false);
+    verifySignResp(signData, response, masterPublic);
+
+    response = cmdSet.signWithPath(sha256(signData), nip44Path, false);
+    verifySignResp(signData, response, nip44Public);
+
+    // BIP-340 SIGN overwrites tmpECPrivateKey before the reused ECDH
+    if (TARGET != TARGET_SIMULATOR) {
+      response = cmdSet.signWithPath(sha256(signData), nip44Path, KeycardCommandSet.SIGN_P2_BIP340_SCHNORR, false);
+      verifySchnorrSignResp(signData, response);
+      assertArrayEquals(nip44Public, extractPublicKeyFromSignature(response.getData()));
+    }
+
+    response = cmdSet.ecdh(cat(peerPublic, new KeyPath(nip44Path).getData()));
+    assertEquals(0x9000, response.getSw());
+    assertArrayEquals(nip44Secret, response.getData());
+
+    // A refused command still sets the path, so the next one there must not get the previous key
+    response = cmdSet.exportKey(eip1581PathData, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, KeycardCommandSet.EXPORT_KEY_P2_EXTENDED_PUBLIC);
+    assertEquals(0x6985, response.getSw());
+    response = cmdSet.exportKey(eip1581PathData, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, false);
+    assertEquals(0x9000, response.getSw());
+    verifyExportedKey(response.getData(), keyPair, chainCode, eip1581Path, false, false);
+
+    // LOAD KEY replaces the master key under the same path
+    assertEquals(0x9000, cmdSet.loadKey(otherKeyPair, false, chainCode).getSw());
+    response = cmdSet.exportKey(eip1581PathData, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, true);
+    assertEquals(0x9000, response.getSw());
+    verifyExportedKey(response.getData(), otherKeyPair, chainCode, eip1581Path, true, false);
+
+    // The alternate PIN derives the same path from another chain code
+    assertEquals(0x9000, cmdSet.verifyPIN("024680").getSw());
+    response = cmdSet.exportKey(eip1581PathData, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, true);
+    assertEquals(0x9000, response.getSw());
+    verifyExportedKey(response.getData(), otherKeyPair, sha256(chainCode), eip1581Path, true, false);
+
+    assertEquals(0x9000, cmdSet.verifyPIN("000000").getSw());
+    response = cmdSet.exportKey(eip1581PathData, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, true);
+    assertEquals(0x9000, response.getSw());
+    verifyExportedKey(response.getData(), otherKeyPair, chainCode, eip1581Path, true, false);
+
+    // GENERATE KEY replaces the master key under the same path
+    byte[] loadedPublic = BIP32KeyPair.fromTLV(response.getData()).getPublicKey();
+    assertEquals(0x9000, cmdSet.generateKey().getSw());
+    response = cmdSet.exportKey(eip1581PathData, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, true);
+    assertEquals(0x9000, response.getSw());
+    byte[] generatedPublic = BIP32KeyPair.fromTLV(response.getData()).getPublicKey();
+    assertFalse(Arrays.equals(loadedPublic, generatedPublic));
+
+    cmdSet.select().checkOK();
+    cmdSet.autoOpenSecureChannel();
+    assertEquals(0x9000, cmdSet.verifyPIN("000000").getSw());
+    response = cmdSet.exportKey(eip1581PathData, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, true);
+    assertEquals(0x9000, response.getSw());
+    assertArrayEquals(generatedPublic, BIP32KeyPair.fromTLV(response.getData()).getPublicKey());
+
+    if (TARGET != TARGET_SIMULATOR) {
+      // EXPORT LEE writes the LEE keys where the derived key is kept
+      byte[] seed = Mnemonic.toBinarySeed("fan empower output between game genius forest bulk party small arm shuffle", "");
+      byte[] expectedPublic = Hex.decode("0423134cb96d1f5ec2ec023c6462317eee077f54730b14911b2eca0f0474b42688339128c030ad646c818bb2779d2901f758a527be9b849760f8191c72cdcecf9d");
+      byte[] leePathData = new byte[] {(byte) 0x80, 0x00, 0x00, 0x2B, (byte) 0x80, 0x00, 0x00, 0x3C};
+
+      assertEquals(0x9000, cmdSet.loadLEEKey(seed).getSw());
+      response = cmdSet.exportKey(leePathData, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, true);
+      assertEquals(0x9000, response.getSw());
+      assertArrayEquals(expectedPublic, BIP32KeyPair.fromTLV(response.getData()).getPublicKey());
+
+      response = cmdSet.exportLEEKey(leePathData, KeycardApplet.DERIVE_P1_SOURCE_MASTER);
+      assertEquals(0x9000, response.getSw());
+
+      response = cmdSet.exportKey(leePathData, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, true);
+      assertEquals(0x9000, response.getSw());
+      assertArrayEquals(expectedPublic, BIP32KeyPair.fromTLV(response.getData()).getPublicKey());
+    }
+  }
+
+  @Test
   @DisplayName("LEE Keys")
   void leeKeysTest() throws Exception {
     byte[] seed = Mnemonic.toBinarySeed("fan empower output between game genius forest bulk party small arm shuffle", "");
@@ -1600,12 +1714,7 @@ public class KeycardTest {
       assertEquals(KeycardApplet.TLV_PRIV_KEY, keyTemplate[2]);
       byte[] privateKey = Arrays.copyOfRange(keyTemplate, 4, 4 + keyTemplate[3]);
 
-      byte[] tPrivKey = key.getPrivKey().toByteArray();
-
-      if (tPrivKey[0] == 0x00) {
-        tPrivKey = Arrays.copyOfRange(tPrivKey, 1, tPrivKey.length);
-      }
-
+      byte[] tPrivKey = Numeric.toBytesPadded(key.getPrivKey(), 32);
       assertArrayEquals(tPrivKey, privateKey);
     }
   }

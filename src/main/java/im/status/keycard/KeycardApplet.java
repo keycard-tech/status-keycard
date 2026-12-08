@@ -160,6 +160,7 @@ public class KeycardApplet extends Applet {
   private SECP256k1 secp256k1;
 
   private byte[] derivationOutput;
+  private boolean[] derivationValid;
 
   private byte[] data;
 
@@ -209,6 +210,7 @@ public class KeycardApplet extends Applet {
     // BIP32: secret_key (32) + chain_code (32) = 64
     // LEE private keys: ASK (32) + NSK (32) + VSK_D (32) + VSK_Z (32) = 128
     derivationOutput = JCSystem.makeTransientByteArray((short) (4 * Crypto.KEY_SECRET_SIZE), JCSystem.CLEAR_ON_DESELECT);
+    derivationValid = JCSystem.makeTransientBooleanArray((short) 1, JCSystem.CLEAR_ON_DESELECT);
 
     data = new byte[(short)(MAX_DATA_LENGTH + 1)];
 
@@ -274,18 +276,24 @@ public class KeycardApplet extends Applet {
 
   private void processSecured(APDU apdu) throws ISOException {
     byte[] apduBuffer = apdu.getBuffer();
+    byte ins = apduBuffer[ISO7816.OFFSET_INS];
+
+    // every other command drops the derived key, so no command can leave a stale one
+    if (ins != INS_SIGN && ins != INS_EXPORT_KEY && ins != INS_EXPORT_BIP85 && ins != INS_ECDH) {
+      derivationValid[0] = false;
+    }
 
     if (pin == null) {
-      if (apduBuffer[ISO7816.OFFSET_INS] == INS_INIT) {
+      if (ins == INS_INIT) {
         processInit(apdu);
-      } else if (apduBuffer[ISO7816.OFFSET_INS] == INS_GET_CHALLENGE) {
+      } else if (ins == INS_GET_CHALLENGE) {
         getChallenge(apdu);
       }
 
       return;
     }
 
-    switch (apduBuffer[ISO7816.OFFSET_INS]) {
+    switch (ins) {
       case INS_GET_STATUS:
         getStatus(apdu);
         break;
@@ -633,9 +641,8 @@ public class KeycardApplet extends Applet {
   /**
    * Processes the LOAD KEY command. Requires a secure channel to be already open and the PIN to be verified. The key
    * being loaded will be treated as the master key. If the key is not in extended format (i.e: does not contain a chain
-   * code) no further derivation will be possible. Loading a key resets the current key path and the loaded key becomes
-   * the one used for signing. Transactions are used to make sure that either all key components are loaded correctly
-   * or none is loaded at all.
+   * code) no further derivation will be possible. The loaded key becomes the one used for signing. Transactions are
+   * used to make sure that either all key components are loaded correctly or none is loaded at all.
    *
    * @param apdu the JCRE-owned APDU object.
    */
@@ -789,39 +796,40 @@ public class KeycardApplet extends Applet {
   }
 
   /**
-   * Updates the derivation path for a subsequent EXPORT KEY/SIGN APDU.
+   * Sets the derivation path of the current command; a different path invalidates the key in derivationOutput.
    * 
-   * @param path the path
-   * @param off the offset in the path
+   * @param path the APDU buffer
+   * @param off the offset of the path relative to the data field
    * @param len the len of the path
    */
   private void updateDerivationPath(byte[] path, short off, short len) {
     if (!isExtended) {
-      if (len == 0) {
-        tmpPath[0] = 0;
-      } else {
+      if (len != 0) {
         ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
       }
-
-      return;
-    }
-
-    if (((short) (len % 4) != 0) || (len > (short) (tmpPath.length - 1))) {
+    } else if (((short) (len % 4) != 0) || (len > (short) (tmpPath.length - 1))) {
       ISOException.throwIt(ISO7816.SW_WRONG_DATA);
     }
 
     short pathOff = (short) (ISO7816.OFFSET_CDATA + off);
 
-    tmpPath[0] = (byte) len;
-    Util.arrayCopyNonAtomic(path, pathOff, tmpPath, (short) 1, len);
+    if ((tmpPath[0] != (byte) len) || (Util.arrayCompare(path, pathOff, tmpPath, (short) 1, len) != 0)) {
+      derivationValid[0] = false;
+      tmpPath[0] = (byte) len;
+      Util.arrayCopyNonAtomic(path, pathOff, tmpPath, (short) 1, len);
+    }
   }
 
   /**
-   * Internal derivation function, called by DERIVE KEY and EXPORT KEY
+   * Derives the key at tmpPath into derivationOutput, unless derivationValid says it is already there.
    * @param apduBuffer the APDU buffer
    * @param off the offset in the APDU buffer relative to the data field
    */
   private void doDerive(byte[] apduBuffer, short off) {
+    if (derivationValid[0]) {
+      return;
+    }
+
     boolean lee = masterSsk.isInitialized();
 
     if (tmpPath[0] == 0) {
@@ -829,6 +837,7 @@ public class KeycardApplet extends Applet {
 
       // in LEE mode we can't take this shortcut
       if (!lee) {
+        derivationValid[0] = true;
         return;
       }
     }
@@ -867,6 +876,8 @@ public class KeycardApplet extends Applet {
       crypto.sha256.doFinal(apduBuffer, pubKeyOff, (short) 33, apduBuffer, dataOff);
       crypto.bigMath.modAdd(derivationOutput, (short) 0, Crypto.KEY_SECRET_SIZE, apduBuffer, dataOff, Crypto.KEY_SECRET_SIZE, SECP256k1.SECP256K1_R, (short) 0, Crypto.KEY_SECRET_SIZE);
     }
+
+    derivationValid[0] = true;
   }
 
   /**
@@ -961,6 +972,7 @@ public class KeycardApplet extends Applet {
     Util.arrayFillNonAtomic(leeMasterChainCode, (short) 0, (short) leeMasterChainCode.length, (byte) 0);
     Util.arrayFillNonAtomic(tmpPath, (short) 0, (short) tmpPath.length, (byte) 0);
     Util.arrayFillNonAtomic(derivationOutput, (short) 0, (short) derivationOutput.length, (byte) 0);
+    derivationValid[0] = false;
     Util.arrayFillNonAtomic(keyUID, (short) 0, (short) keyUID.length, (byte) 0);
   }
 
