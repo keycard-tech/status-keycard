@@ -366,6 +366,23 @@ public class KeycardTest {
     assertEquals(0x9000, response.getSw());
     respData = response.getData();
     assertEquals(0x04, respData[0]);
+
+    // ----- A new secure channel needs the PIN again -----
+    if (cmdSet.getApplicationInfo().hasCredentialsManagementCapability()) {
+      cmdSet.autoOpenSecureChannel();
+      response = cmdSet.verifyPIN("000000");
+      assertEquals(0x9000, response.getSw());
+
+      // The same PIN, so a failure here leaves the PIN the later tests expect
+      cmdSet.autoOpenSecureChannel();
+      response = cmdSet.changePIN(KeycardApplet.CHANGE_PIN_P1_USER_PIN, "000000");
+      assertEquals(0x6985, response.getSw());
+
+      response = cmdSet.verifyPIN("000000");
+      assertEquals(0x9000, response.getSw());
+      response = cmdSet.changePIN(KeycardApplet.CHANGE_PIN_P1_USER_PIN, "000000");
+      assertEquals(0x9000, response.getSw());
+    }
   }
 
   @Test
