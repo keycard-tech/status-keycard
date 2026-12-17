@@ -910,6 +910,34 @@ public class KeycardTest {
   }
 
   @Test
+  @DisplayName("INIT with the highest PIN retry limit")
+  @Capabilities({"credentialsManagement", "factoryReset"})
+  void initMaxPinRetriesTest() throws Exception {
+    APDUResponse response = cmdSet.factoryReset();
+    assertEquals(0x9000, response.getSw());
+    cmdSet.select().checkOK();
+
+    response = cmdSet.init("000000", "024680", "012345678901", new byte[0], KeycardApplet.PIN_MAX_RETRIES, (byte) 5);
+    assertEquals(0x9000, response.getSw());
+    cmdSet.select().checkOK();
+    assertTrue(cmdSet.getApplicationInfo().isInitializedCard());
+
+    cmdSet.autoOpenSecureChannel();
+    response = cmdSet.verifyPIN("111111");
+    assertEquals(0x63C0 | (KeycardApplet.PIN_MAX_RETRIES - 1), response.getSw());
+    response = cmdSet.verifyPIN("000000");
+    assertEquals(0x9000, response.getSw());
+    response = cmdSet.verifyPIN("024680");
+    assertEquals(0x9000, response.getSw());
+
+    // Leave the card in a clean, initialized state for subsequent tests.
+    response = cmdSet.factoryReset();
+    assertEquals(0x9000, response.getSw());
+    cmdSet.select().checkOK();
+    initCard(cmdSet);
+  }
+
+  @Test
   @DisplayName("GET CHALLENGE command")
   @Capabilities("secureChannel")
   void getChallengeWithSecureChannelTest() throws Exception {

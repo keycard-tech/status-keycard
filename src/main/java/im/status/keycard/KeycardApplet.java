@@ -398,7 +398,7 @@ public class KeycardApplet extends Applet {
 
     // This PIN must never verify succesfully, initialize with any alphabetic value (valid PINs are all digits)
     sentinelPIN = new OwnerPIN(pinLimit, PIN_LENGTH);
-    sentinelPIN.update(Crypto.KEY_LEE_PRIV_SEED, (short) 0, pinLimit);
+    sentinelPIN.update(Crypto.KEY_LEE_PRIV_SEED, (short) 0, PIN_LENGTH);
 
     pin = mainPIN;
 
