@@ -1109,7 +1109,7 @@ public class KeycardApplet extends Applet {
    */
   private void exportKey(APDU apdu) {
     byte[] apduBuffer = apdu.getBuffer();
-    short dataLen = (short) apduBuffer[ISO7816.OFFSET_LC];
+    short dataLen = (short) (apduBuffer[ISO7816.OFFSET_LC] & (short) 0xFF);
 
     if (!pin.isValidated() || !masterPrivate.isInitialized()) {
       ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
@@ -1192,7 +1192,7 @@ public class KeycardApplet extends Applet {
    */
   private void exportLee(APDU apdu) {
     byte[] apduBuffer = apdu.getBuffer();
-    short dataLen = (short) apduBuffer[ISO7816.OFFSET_LC];
+    short dataLen = (short) (apduBuffer[ISO7816.OFFSET_LC] & (short) 0xFF);
 
     if (!pin.isValidated() || !masterSsk.isInitialized()) {
       ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
@@ -1279,7 +1279,7 @@ public class KeycardApplet extends Applet {
     byte[] apduBuffer = apdu.getBuffer();
 
     byte outLen = apduBuffer[OFFSET_P1];
-    short pathLen = (short) apduBuffer[ISO7816.OFFSET_LC];
+    short pathLen = (short) (apduBuffer[ISO7816.OFFSET_LC] & (short) 0xFF);
 
     if (!pin.isValidated() || !masterPrivate.isInitialized()) {
       ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
