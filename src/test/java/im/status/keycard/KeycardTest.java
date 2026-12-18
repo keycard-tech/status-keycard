@@ -1182,6 +1182,10 @@ public class KeycardTest {
     keyTemplate = response.getData();
     verifyExportedKey(keyTemplate, keyPair, chainCode, new int[] { 0x8000002b, 0x8000003c, 0x8000062c, 0x00000000 }, true, true);
 
+    // Length byte with the high bit set
+    response = cmdSet.exportKey(new byte[128], KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, true);
+    assertEquals(0x6A80, response.getSw());
+
     // Alt PIN
     response = cmdSet.verifyPIN("024680");
     assertEquals(0x9000, response.getSw());
@@ -1233,6 +1237,10 @@ public class KeycardTest {
       assertArrayEquals(expectedVskD, tlvReader.readPrimitive(KeycardApplet.TLV_LEE_VSK_D));
       assertArrayEquals(expectedVskZ, tlvReader.readPrimitive(KeycardApplet.TLV_LEE_VSK_Z));
     }
+
+    // Length byte with the high bit set
+    response = cmdSet.exportLEEKey(new byte[128], KeycardApplet.DERIVE_P1_SOURCE_MASTER);
+    assertEquals(0x6A80, response.getSw());
   }
 
   @Test
@@ -1251,6 +1259,10 @@ public class KeycardTest {
     response = cmdSet.exportBIP85(64, new KeyPath("m/83696968'/0'/0'").getData());
     assertEquals(0x9000, response.getSw());
     assertArrayEquals(expectedData, response.getData());
+
+    // Length byte with the high bit set
+    response = cmdSet.exportBIP85(64, new byte[128]);
+    assertEquals(0x6A80, response.getSw());
   }
 
   @Test
