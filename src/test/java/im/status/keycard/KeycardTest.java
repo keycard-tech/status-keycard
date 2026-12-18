@@ -760,6 +760,8 @@ public class KeycardTest {
     response = cmdSet.loadKey(keyPair, false, chainCode);
     assertEquals(0x9000, response.getSw());
     verifyKeyUID(response.getData(), ((ECPublicKey) keyPair.getPublic()));
+    response = cmdSet.exportKey(new byte[] {0x00, 0x00, 0x00, 0x00}, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, true);
+    assertEquals(0x9000, response.getSw());
 
     // Check omitted public key
     response = cmdSet.loadKey(keyPair, true, null);
@@ -768,6 +770,34 @@ public class KeycardTest {
     response = cmdSet.loadKey(keyPair, true, chainCode);
     assertEquals(0x9000, response.getSw());
     verifyKeyUID(response.getData(), ((ECPublicKey) keyPair.getPublic()));
+
+    // The card leaves ciphertext bytes 36 and 37 right after the data
+    for (byte next : new byte[] {0x00, 0x20}) {
+      byte[] data = new byte[36];
+      new Random().nextBytes(data);
+      System.arraycopy(new byte[] {(byte) 0xA1, 0x22, (byte) 0x81, 0x20}, 0, data, 0, 4);
+
+      byte[] probe = cmdSet.getSecureChannel().protectedCommand(0x80, KeycardApplet.INS_LOAD_KEY, KeycardApplet.LOAD_KEY_P1_EC, 0, data).getData();
+      data[31] ^= (byte) (probe[36] ^ 0x82);
+      data[32] ^= (byte) (probe[37] ^ next);
+
+      response = cmdSet.loadKey(data, KeycardApplet.LOAD_KEY_P1_EC);
+      assertEquals(0x9000, response.getSw());
+      verifyKeyUID(response.getData(), ECNamedCurveTable.getParameterSpec("secp256k1").getG().multiply(new BigInteger(1, Arrays.copyOfRange(data, 4, 36))).getEncoded(false));
+
+      // Loaded without a chain code
+      response = cmdSet.exportKey(new byte[] {0x00, 0x00, 0x00, 0x00}, KeycardApplet.DERIVE_P1_SOURCE_MASTER, false, true);
+      assertEquals(0x6985, response.getSw());
+    }
+
+    // Chain code that runs one byte past the data
+    byte[] cutShort = new byte[69];
+    new Random().nextBytes(cutShort);
+    System.arraycopy(new byte[] {(byte) 0xA1, 0x43, (byte) 0x81, 0x20}, 0, cutShort, 0, 4);
+    cutShort[36] = (byte) 0x82;
+    cutShort[37] = 0x20;
+    response = cmdSet.loadKey(cutShort, KeycardApplet.LOAD_KEY_P1_EXT_EC);
+    assertEquals(0x6A80, response.getSw());
 
     byte[] seed = new byte[64];
     new Random().nextBytes(seed);
