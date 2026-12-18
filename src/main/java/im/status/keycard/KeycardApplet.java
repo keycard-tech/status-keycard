@@ -698,6 +698,7 @@ public class KeycardApplet extends Applet {
     short pubOffset = (short)(ISO7816.OFFSET_CDATA + (apduBuffer[(short) (ISO7816.OFFSET_CDATA + 1)] == (byte) 0x81 ? 3 : 2));
     short privOffset = (short)(pubOffset + apduBuffer[(short)(pubOffset + 1)] + 2);
     short chainOffset = (short)(privOffset + apduBuffer[(short)(privOffset + 1)] + 2);
+    short dataEnd = (short)(ISO7816.OFFSET_CDATA + (apduBuffer[ISO7816.OFFSET_LC] & 0xFF));
 
     if (apduBuffer[pubOffset] != TLV_PUB_KEY) {
       chainOffset = privOffset;
@@ -712,13 +713,13 @@ public class KeycardApplet extends Applet {
     JCSystem.beginTransaction();
 
     try {
-      isExtended = (apduBuffer[chainOffset] == TLV_CHAIN_CODE);
+      isExtended = (chainOffset < dataEnd) && (apduBuffer[chainOffset] == TLV_CHAIN_CODE);
 
       masterPrivate.setS(apduBuffer, (short) (privOffset + 2), apduBuffer[(short) (privOffset + 1)]);
       masterSsk.clearKey();
 
       if (isExtended) {
-        if (apduBuffer[(short) (chainOffset + 1)] == CHAIN_CODE_SIZE) {
+        if ((apduBuffer[(short) (chainOffset + 1)] == CHAIN_CODE_SIZE) && ((short) (chainOffset + 2 + CHAIN_CODE_SIZE) <= dataEnd)) {
           Util.arrayCopy(apduBuffer, (short) (chainOffset + 2), masterChainCode, (short) 0, apduBuffer[(short) (chainOffset + 1)]);
         } else {
           ISOException.throwIt(ISO7816.SW_WRONG_DATA);
