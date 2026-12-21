@@ -17,6 +17,7 @@ import org.bitcoinj.crypto.HDKeyDerivation;
 import org.bouncycastle.jce.ECNamedCurveTable;
 import org.bouncycastle.jce.spec.ECParameterSpec;
 import org.bouncycastle.jce.spec.ECPublicKeySpec;
+import org.bouncycastle.math.ec.ECPoint;
 import org.bouncycastle.util.encoders.Hex;
 import org.junit.jupiter.api.*;
 import org.web3j.crypto.*;
@@ -1067,12 +1068,12 @@ public class KeycardTest {
     String derivedPath = "m/2";
     response = cmdSet.signWithPath(hash, derivedPath, false);
     verifySignResp(data, response);
+    byte[] derivedPublicKey = extractPublicKeyFromSignature(response.getData());
 
-    // Sign Schnorr
-    byte[] schnorrData = Arrays.copyOf(hash, 64); // Schnorr with 0 tweak
+    // Sign Schnorr, with the zero tweak keycard-java appends
     if (TARGET != TARGET_SIMULATOR) {
-      response = cmdSet.signWithPath(schnorrData, derivedPath, KeycardCommandSet.SIGN_P2_BIP340_SCHNORR, false);
-      verifySchnorrSignResp(data, response);
+      response = cmdSet.signWithPath(hash, derivedPath, KeycardCommandSet.SIGN_P2_BIP340_SCHNORR, false);
+      verifySchnorrSignResp(hash, response, derivedPublicKey);
     }
 
     // Alt PIN
@@ -1083,7 +1084,7 @@ public class KeycardTest {
     verifySignResp(data, response);
   }
 
-  private void verifySchnorrSignResp(byte[] data, APDUResponse response) throws Exception {
+  private void verifySchnorrSignResp(byte[] hash, APDUResponse response, byte[] expectedPublicKey) throws Exception {
     assertEquals(0x9000, response.getSw());
     byte[] sig = response.getData();
     byte[] keyData = extractPublicKeyFromSignature(sig);
@@ -1091,9 +1092,39 @@ public class KeycardTest {
 
     assertEquals(65, keyData.length);
     assertEquals((byte) 4, keyData[0]);
+    assertArrayEquals(expectedPublicKey, keyData);
     assertEquals(66, sig.length);
     assertEquals((byte) 0x88, sig[0]);
     assertEquals((byte) 64, sig[1]);
+    assertTrue(verifyBIP340(hash, keyData, Arrays.copyOfRange(sig, 2, 66)));
+  }
+
+  private boolean verifyBIP340(byte[] hash, byte[] publicKey, byte[] sig) throws Exception {
+    ECParameterSpec ecSpec = ECNamedCurveTable.getParameterSpec("secp256k1");
+    ECPoint pub = ecSpec.getCurve().decodePoint(publicKey).normalize();
+    byte[] r = Arrays.copyOf(sig, 32);
+    BigInteger s = new BigInteger(1, Arrays.copyOfRange(sig, 32, 64));
+    BigInteger e = new BigInteger(1, taggedHash("BIP0340/challenge", r, pub.getAffineXCoord().getEncoded(), hash)).mod(ecSpec.getN());
+
+    if (pub.getAffineYCoord().testBitZero()) {
+      pub = pub.negate();
+    }
+
+    ECPoint rPoint = ecSpec.getG().multiply(s).subtract(pub.multiply(e)).normalize();
+    return s.compareTo(ecSpec.getN()) < 0 && !rPoint.isInfinity() && !rPoint.getAffineYCoord().testBitZero() && Arrays.equals(r, rPoint.getAffineXCoord().getEncoded());
+  }
+
+  private byte[] taggedHash(String tag, byte[]... parts) throws Exception {
+    MessageDigest md = MessageDigest.getInstance("SHA-256");
+    byte[] tagHash = md.digest(tag.getBytes());
+    md.update(tagHash);
+    md.update(tagHash);
+
+    for (byte[] part : parts) {
+      md.update(part);
+    }
+
+    return md.digest();
   }
 
   private void verifySignResp(byte[] data, APDUResponse response) throws Exception {
