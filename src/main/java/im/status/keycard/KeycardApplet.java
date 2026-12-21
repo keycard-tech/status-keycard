@@ -695,16 +695,17 @@ public class KeycardApplet extends Applet {
    * @param apduBuffer the APDU buffer
    */
   private void loadKeyPair(byte[] apduBuffer) {
-    short pubOffset = (short)(ISO7816.OFFSET_CDATA + (apduBuffer[(short) (ISO7816.OFFSET_CDATA + 1)] == (byte) 0x81 ? 3 : 2));
-    short privOffset = (short)(pubOffset + apduBuffer[(short)(pubOffset + 1)] + 2);
-    short chainOffset = (short)(privOffset + apduBuffer[(short)(privOffset + 1)] + 2);
     short dataEnd = (short)(ISO7816.OFFSET_CDATA + (apduBuffer[ISO7816.OFFSET_LC] & 0xFF));
+    short pubOffset = (short)(ISO7816.OFFSET_CDATA + (apduBuffer[(short) (ISO7816.OFFSET_CDATA + 1)] == (byte) 0x81 ? 3 : 2));
+    short privOffset = pubOffset;
 
-    if (apduBuffer[pubOffset] != TLV_PUB_KEY) {
-      chainOffset = privOffset;
-      privOffset = pubOffset;
+    if (apduBuffer[pubOffset] == TLV_PUB_KEY) {
+      privOffset = tlvEnd(apduBuffer, pubOffset, dataEnd);
+    } else {
       pubOffset = -1;
     }
+
+    short chainOffset = tlvEnd(apduBuffer, privOffset, dataEnd);
 
     if (!((apduBuffer[ISO7816.OFFSET_CDATA] == TLV_KEY_TEMPLATE) && (apduBuffer[privOffset] == TLV_PRIV_KEY)))  {
       ISOException.throwIt(ISO7816.SW_WRONG_DATA);
@@ -715,7 +716,7 @@ public class KeycardApplet extends Applet {
     try {
       isExtended = (chainOffset < dataEnd) && (apduBuffer[chainOffset] == TLV_CHAIN_CODE);
 
-      masterPrivate.setS(apduBuffer, (short) (privOffset + 2), apduBuffer[(short) (privOffset + 1)]);
+      masterPrivate.setS(apduBuffer, (short) (privOffset + 2), (short) (chainOffset - privOffset - 2));
       masterSsk.clearKey();
 
       if (isExtended) {
@@ -729,7 +730,7 @@ public class KeycardApplet extends Applet {
       short pubLen;
 
       if (pubOffset != -1) {
-        pubLen = apduBuffer[(short) (pubOffset + 1)];
+        pubLen = (short) (privOffset - pubOffset - 2);
         pubOffset = (short) (pubOffset + 2);
       } else {
         pubOffset = 0;
@@ -743,6 +744,16 @@ public class KeycardApplet extends Applet {
 
     generateKeyUIDAndPrepareResponse(apduBuffer);
     JCSystem.commitTransaction();
+  }
+
+  private short tlvEnd(byte[] apduBuffer, short off, short dataEnd) {
+    off = (short) (off + 2 + (apduBuffer[(short) (off + 1)] & 0xFF));
+
+    if (off > dataEnd) {
+      ISOException.throwIt(ISO7816.SW_WRONG_DATA);
+    }
+
+    return off;
   }
 
   /**

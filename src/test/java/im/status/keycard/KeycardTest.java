@@ -799,6 +799,37 @@ public class KeycardTest {
     response = cmdSet.loadKey(cutShort, KeycardApplet.LOAD_KEY_P1_EXT_EC);
     assertEquals(0x6A80, response.getSw());
 
+    // Private key that runs one byte past the data
+    byte[] privateCutShort = new byte[35];
+    new Random().nextBytes(privateCutShort);
+    System.arraycopy(new byte[] {(byte) 0xA1, 0x22, (byte) 0x81, 0x20}, 0, privateCutShort, 0, 4);
+    response = cmdSet.loadKey(privateCutShort, KeycardApplet.LOAD_KEY_P1_EC);
+    assertEquals(0x6A80, response.getSw());
+
+    // Public and private key lengths with the high bit set, running past the data
+    byte[] withPublic = new byte[103];
+    new Random().nextBytes(withPublic);
+    System.arraycopy(new byte[] {(byte) 0xA1, 0x65, (byte) 0x80, 0x41}, 0, withPublic, 0, 4);
+    withPublic[69] = (byte) 0x81;
+    withPublic[70] = 0x20;
+
+    for (int at : new int[] {3, 70}) {
+      byte[] data = withPublic.clone();
+      data[at] |= (byte) 0x80;
+      response = cmdSet.loadKey(data, KeycardApplet.LOAD_KEY_P1_EC);
+      assertEquals(0x6A80, response.getSw());
+    }
+
+    // No private key, and the card leaves 81 80 right after the data
+    byte[] publicOnly = new byte[69];
+    new Random().nextBytes(publicOnly);
+    System.arraycopy(new byte[] {(byte) 0xA1, 0x43, (byte) 0x80, 0x41}, 0, publicOnly, 0, 4);
+    byte[] probe = cmdSet.getSecureChannel().protectedCommand(0x80, KeycardApplet.INS_LOAD_KEY, KeycardApplet.LOAD_KEY_P1_EC, 0, publicOnly).getData();
+    publicOnly[64] ^= (byte) (probe[69] ^ 0x81);
+    publicOnly[65] ^= (byte) (probe[70] ^ 0x80);
+    response = cmdSet.loadKey(publicOnly, KeycardApplet.LOAD_KEY_P1_EC);
+    assertEquals(0x6A80, response.getSw());
+
     byte[] seed = new byte[64];
     new Random().nextBytes(seed);
 
